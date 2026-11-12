@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import json
 import logging
@@ -72,22 +73,32 @@ def _llm_endpoint() -> tuple[str, str, str]:
     return s.llm_base_url, s.llm_api_key, s.llm_model
 
 
-async def _chat_completion(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict:
+async def _chat_completion(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> dict:
     """调用 OpenAI 兼容 chat/completions（非流式）。"""
     base, api_key, model = _llm_endpoint()
     payload: dict[str, Any] = {"model": model, "messages": messages}
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
-    async with httpx.AsyncClient(timeout=300) as client:
-        resp = await client.post(
-            f"{base.rstrip('/')}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    url = f"{base.rstrip('/')}/chat/completions"
+
+    async def _post(c: httpx.AsyncClient):
+        return await c.post(url, headers=headers, json=payload)
+
+    if client is not None:
+        resp = await _post(client)
+    else:
+        async with httpx.AsyncClient(timeout=300) as owned:
+            resp = await _post(owned)
     if resp.status_code >= 400:
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
@@ -121,12 +132,72 @@ def _merge_tool_call_delta(acc: dict[int, dict[str, Any]], tc: dict[str, Any]) -
         )
 
 
+async def _consume_chat_stream(
+    resp: httpx.Response,
+    *,
+    on_event: EventCallback | None,
+    emit_tokens: bool,
+) -> dict:
+    content_parts: list[str] = []
+    tool_acc: dict[int, dict[str, Any]] = {}
+    saw_tool_calls = False
+    if resp.status_code >= 400:
+        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"LLM 调用失败 {resp.status_code}: {body}",
+        )
+    async for raw_line in resp.aiter_lines():
+        line = (raw_line or "").strip()
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        choice = (chunk.get("choices") or [{}])[0]
+        delta = choice.get("delta") or {}
+        if not isinstance(delta, dict):
+            continue
+
+        reasoning = delta.get("reasoning_content")
+        if reasoning is None:
+            reasoning = delta.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            await _emit(on_event, {"type": "reasoning", "content": reasoning})
+
+        tcs = delta.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            saw_tool_calls = True
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    _merge_tool_call_delta(tool_acc, tc)
+
+        piece = delta.get("content")
+        if isinstance(piece, str) and piece:
+            content_parts.append(piece)
+            if emit_tokens and not saw_tool_calls:
+                await _emit(on_event, {"type": "token", "content": piece})
+
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content_parts),
+    }
+    if tool_acc:
+        message["tool_calls"] = [tool_acc[i] for i in sorted(tool_acc.keys())]
+    return message
+
+
 async def _chat_completion_stream(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     *,
     on_event: EventCallback | None = None,
     emit_tokens: bool = True,
+    client: httpx.AsyncClient | None = None,
 ) -> dict:
     """流式 chat/completions：边推 reasoning/token，边拼装完整 message。
 
@@ -137,75 +208,23 @@ async def _chat_completion_stream(
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
-
-    content_parts: list[str] = []
-    tool_acc: dict[int, dict[str, Any]] = {}
-    saw_tool_calls = False
-
-    async with httpx.AsyncClient(timeout=300) as client:
-        async with client.stream(
-            "POST",
-            f"{base.rstrip('/')}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-            },
-            json=payload,
-        ) as resp:
-            if resp.status_code >= 400:
-                body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                raise HTTPException(
-                    status.HTTP_502_BAD_GATEWAY,
-                    f"LLM 调用失败 {resp.status_code}: {body}",
-                )
-            async for raw_line in resp.aiter_lines():
-                line = (raw_line or "").strip()
-                if not line:
-                    continue
-                if line.startswith(":"):
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if not data_str or data_str == "[DONE]":
-                    continue
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                choice = (chunk.get("choices") or [{}])[0]
-                delta = choice.get("delta") or {}
-                if not isinstance(delta, dict):
-                    continue
-
-                reasoning = delta.get("reasoning_content")
-                if reasoning is None:
-                    reasoning = delta.get("reasoning")
-                if isinstance(reasoning, str) and reasoning:
-                    await _emit(on_event, {"type": "reasoning", "content": reasoning})
-
-                tcs = delta.get("tool_calls")
-                if isinstance(tcs, list) and tcs:
-                    saw_tool_calls = True
-                    for tc in tcs:
-                        if isinstance(tc, dict):
-                            _merge_tool_call_delta(tool_acc, tc)
-
-                piece = delta.get("content")
-                if isinstance(piece, str) and piece:
-                    content_parts.append(piece)
-                    # 收束轮才推 token；一旦出现 tool_calls 就不再推正文增量
-                    if emit_tokens and not saw_tool_calls:
-                        await _emit(on_event, {"type": "token", "content": piece})
-
-    message: dict[str, Any] = {
-        "role": "assistant",
-        "content": "".join(content_parts),
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
     }
-    if tool_acc:
-        message["tool_calls"] = [tool_acc[i] for i in sorted(tool_acc.keys())]
-    return message
+    url = f"{base.rstrip('/')}/chat/completions"
+
+    if client is not None:
+        async with client.stream("POST", url, headers=headers, json=payload) as resp:
+            return await _consume_chat_stream(
+                resp, on_event=on_event, emit_tokens=emit_tokens
+            )
+    async with httpx.AsyncClient(timeout=300) as owned:
+        async with owned.stream("POST", url, headers=headers, json=payload) as resp:
+            return await _consume_chat_stream(
+                resp, on_event=on_event, emit_tokens=emit_tokens
+            )
 
 
 def _tool_defs(runtime: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -410,6 +429,7 @@ async def _run_agent_llm(
     extra_deps: list[dict[str, str]] | None = None,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
+    await _emit(on_event, {"type": "status", "phase": "resolving_deps"})
     prompt, deps = read_prompt_deps(cap)
     runtime = await _resolve_manifest(db, user, deps or [])
     # 工作流 agent 节点内联绑定的额外能力（并入专家包依赖）
@@ -444,7 +464,10 @@ async def _run_agent_llm(
         resolve_user_bound_env_for,
     )
 
+    llm_client: httpx.AsyncClient | None = None
     try:
+        # DB 会话不可并发：先串行解析凭据，再并行握手连接
+        prepared: list[tuple[str, Any, dict[str, str], dict[str, str]]] = []
         mcp_info: list[dict[str, Any]] = []
         for m in runtime.get("mcps") or []:
             try:
@@ -477,13 +500,36 @@ async def _run_agent_llm(
                             }
                         )
                         continue
-                mcp_info.append(
-                    await bridge.connect_capability(m["name"], mcp_cap, env=cap_env, user_env=user_env)
-                )
+                prepared.append((m["name"], mcp_cap, cap_env, user_env))
             except Exception as exc:  # noqa: BLE001
                 mcp_info.append({"name": m["name"], "connected": False, "error": str(exc)[:200]})
+
+        sem = asyncio.Semaphore(4)
+
+        async def _connect_one(
+            name: str, mcp_cap: Any, cap_env: dict[str, str], user_env: dict[str, str]
+        ) -> dict[str, Any]:
+            await _emit(
+                on_event,
+                {"type": "status", "phase": "connecting_mcp", "detail": name},
+            )
+            async with sem:
+                try:
+                    return await bridge.connect_capability(
+                        name, mcp_cap, env=cap_env, user_env=user_env
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return {"name": name, "connected": False, "error": str(exc)[:200]}
+
+        if prepared:
+            connected = await asyncio.gather(
+                *[_connect_one(n, c, e, u) for n, c, e, u in prepared]
+            )
+            mcp_info.extend(connected)
+
         runtime["mcp_connected"] = mcp_info
         runtime["mcp_tools"] = bridge.tool_names
+        await _emit(on_event, {"type": "status", "phase": "ready"})
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": _system_prompt(cap, prompt, runtime)},
@@ -499,15 +545,20 @@ async def _run_agent_llm(
         tool_calls = 0
         steps: list[dict[str, Any]] = []
         stream_mode = on_event is not None
+        llm_client = httpx.AsyncClient(timeout=300)
 
         for round_idx in range(1, iterations + 1):
             await _emit(on_event, {"type": "round_start", "round": round_idx})
             if stream_mode:
                 message = await _chat_completion_stream(
-                    messages, tools, on_event=on_event, emit_tokens=True
+                    messages,
+                    tools,
+                    on_event=on_event,
+                    emit_tokens=True,
+                    client=llm_client,
                 )
             else:
-                data = await _chat_completion(messages, tools)
+                data = await _chat_completion(messages, tools, client=llm_client)
                 choice = (data.get("choices") or [{}])[0]
                 message = choice.get("message") or {}
             tool_calls_msg = message.get("tool_calls")
@@ -606,4 +657,6 @@ async def _run_agent_llm(
             "steps": steps,
         }
     finally:
+        if llm_client is not None:
+            await llm_client.aclose()
         await bridge.close()

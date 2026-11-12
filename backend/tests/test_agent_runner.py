@@ -52,7 +52,7 @@ async def test_runtime_task_real_llm(client, publisher_headers, admin_headers, m
 
     seen = {}
 
-    async def fake_chat(messages, tools):
+    async def fake_chat(messages, tools, *, client=None):
         seen["ctx"] = agent_runner._llm_ctx.get()
         return {"choices": [{"message": {"role": "assistant", "content": "真实回答：你好"}}]}
 
@@ -86,7 +86,7 @@ async def test_agent_loop_executes_tool_calls(client, publisher_headers, admin_h
 
     calls = {"n": 0}
 
-    async def fake_chat(messages, tools):
+    async def fake_chat(messages, tools, *, client=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return {
@@ -151,7 +151,7 @@ async def test_a2a_task_real_llm(client, publisher_headers, admin_headers, monke
         client, publisher_headers, admin_headers, persona, "agent", _agent_zip(persona)
     )
 
-    async def fake_chat(messages, tools):
+    async def fake_chat(messages, tools, *, client=None):
         return {"choices": [{"message": {"role": "assistant", "content": "A2A真实回答"}}]}
 
     monkeypatch.setattr(agent_runner, "is_llm_configured", lambda: True)
@@ -200,7 +200,7 @@ async def test_agent_skill_tool_activation(client, publisher_headers, admin_head
 
     calls = []
 
-    async def fake_chat(messages, tools):
+    async def fake_chat(messages, tools, *, client=None):
         calls.append((list(messages), list(tools)))
         if len(calls) == 1:
             return {
@@ -270,13 +270,13 @@ def _parse_sse(text: str) -> list[dict]:
 
 @pytest.mark.asyncio
 async def test_runtime_task_stream_events(client, publisher_headers, admin_headers, monkeypatch):
-    """stream=true：事件序至少 start → round_start → reasoning → done。"""
+    """stream=true：事件序至少 start → status → round_start → reasoning → done。"""
     persona = "llm-stream-persona"
     await _publish_capability(
         client, publisher_headers, admin_headers, persona, "agent", _agent_zip(persona)
     )
 
-    async def fake_stream(messages, tools, *, on_event=None, emit_tokens=True):
+    async def fake_stream(messages, tools, *, on_event=None, emit_tokens=True, client=None):
         if on_event:
             await on_event({"type": "reasoning", "content": "先想清楚"})
             await on_event({"type": "token", "content": "流式回答"})
@@ -299,10 +299,14 @@ async def test_runtime_task_stream_events(client, publisher_headers, admin_heade
     events = _parse_sse(r.text)
     types = [e.get("type") for e in events]
     assert "start" in types
+    assert "status" in types
     assert "round_start" in types
     assert "reasoning" in types
     assert "done" in types
-    assert types.index("start") < types.index("round_start") < types.index("done")
+    assert types.index("start") < types.index("status") < types.index("round_start") < types.index("done")
+    phases = [e.get("phase") for e in events if e.get("type") == "status"]
+    assert "resolving_deps" in phases
+    assert "ready" in phases
     done = next(e for e in events if e["type"] == "done")
     assert done["result"]["output"] == "流式回答"
     assert done["result"]["mode"] == "llm"
@@ -321,7 +325,7 @@ async def test_runtime_task_stream_tool_events(
 
     calls = {"n": 0}
 
-    async def fake_stream(messages, tools, *, on_event=None, emit_tokens=True):
+    async def fake_stream(messages, tools, *, on_event=None, emit_tokens=True, client=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return {
@@ -379,7 +383,7 @@ async def test_runtime_task_stream_false_still_json(
         client, publisher_headers, admin_headers, persona, "agent", _agent_zip(persona)
     )
 
-    async def fake_chat(messages, tools):
+    async def fake_chat(messages, tools, *, client=None):
         return {"choices": [{"message": {"role": "assistant", "content": "同步回答"}}]}
 
     monkeypatch.setattr(agent_runner, "is_llm_configured", lambda: True)
@@ -459,3 +463,37 @@ async def test_chat_completion_stream_parses_sse(monkeypatch):
     assert "tool_calls" not in msg
     assert any(e["type"] == "reasoning" and e["content"] == "思考" for e in events)
     assert "".join(e["content"] for e in events if e["type"] == "token") == "你好"
+
+
+@pytest.mark.asyncio
+async def test_resolve_manifest_by_name_not_full_scan(monkeypatch):
+    """_resolve_manifest 按名 resolve_capability，不扫全库 visible。"""
+    from app.services import marketplace as mp
+
+    class _Cap:
+        name = "s"
+        type = "skill"
+        version = "1.0.0"
+        status = "published"
+        input_schema = {}
+
+    async def fake_resolve(db, user, name, version=None):
+        assert name == "s"
+        return _Cap()
+
+    async def boom_visible(*a, **k):
+        raise AssertionError("不应再全量 get_visible_capabilities")
+
+    monkeypatch.setattr(mp, "resolve_capability", fake_resolve)
+    monkeypatch.setattr(mp, "get_visible_capabilities", boom_visible)
+
+    runtime = await mp._resolve_manifest(
+        None, None, [{"name": "s", "type": "skill", "version": "1.0.0"}]
+    )
+    assert runtime["skills"] == [{"name": "s", "version": "1.0.0"}]
+
+
+def test_default_agent_max_iterations_is_20():
+    from app.config import get_settings
+
+    assert get_settings().agent_max_iterations == 20

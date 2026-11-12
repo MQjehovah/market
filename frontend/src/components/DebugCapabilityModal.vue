@@ -25,6 +25,7 @@ const liveReasoning = ref('')
 const liveOutput = ref('')
 const liveTools = ref([])
 const liveRound = ref(0)
+const liveStatus = ref('')
 const mcpTools = ref([])
 const mcpSelected = ref('')
 const mcpParams = ref('{}')
@@ -82,6 +83,16 @@ function resetLive() {
   liveOutput.value = ''
   liveTools.value = []
   liveRound.value = 0
+  liveStatus.value = ''
+}
+
+function statusText(ev) {
+  const phase = ev?.phase || ''
+  const detail = ev?.detail || ''
+  if (phase === 'resolving_deps') return '准备中：解析依赖…'
+  if (phase === 'connecting_mcp') return detail ? `准备中：连接 ${detail}…` : '准备中：连接 MCP…'
+  if (phase === 'ready') return '准备完成，开始推理…'
+  return phase ? `准备中：${phase}` : ''
 }
 
 function reset() {
@@ -226,7 +237,12 @@ function switchMode(m) {
 
 function onAgentStreamEvent(ev) {
   if (!ev || !ev.type) return
+  if (ev.type === 'status') {
+    liveStatus.value = statusText(ev)
+    return
+  }
   if (ev.type === 'round_start') {
+    liveStatus.value = ''
     liveRound.value = Number(ev.round) || liveRound.value + 1
     return
   }
@@ -288,7 +304,7 @@ async function run() {
     const name = encodeURIComponent(cap.name)
     if (isAgentLike.value) {
       await api.streamPost(
-        `/runtime/agents/${name}/tasks?stream=true&include_trace=true`,
+        `/runtime/agents/${name}/tasks?stream=true`,
         { task: textInput.value },
         onAgentStreamEvent
       )
@@ -583,11 +599,13 @@ function stepBadge(name) {
       </div>
 
       <div
-        v-if="isAgentLike && (busy || liveReasoning || liveTools.length || liveOutput) && !result"
+        v-if="isAgentLike && (busy || liveStatus || liveReasoning || liveTools.length || liveOutput) && !result"
         class="result mt-16"
       >
         <div class="flex-between">
-          <h4 style="margin: 0">执行中{{ liveRound ? ` · 第 ${liveRound} 轮` : '' }}</h4>
+          <h4 style="margin: 0">
+            执行中{{ liveRound ? ` · 第 ${liveRound} 轮` : '' }}{{ liveStatus ? ` · ${liveStatus}` : '' }}
+          </h4>
           <span class="muted" style="font-size: 12px">流式推送</span>
         </div>
         <details v-if="liveReasoning" class="mt-12" open>

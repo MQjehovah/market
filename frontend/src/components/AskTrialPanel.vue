@@ -28,6 +28,7 @@ const liveReasoning = ref('')
 const liveOutput = ref('')
 const liveTools = ref([])
 const liveRound = ref(0)
+const liveStatus = ref('')
 const reasoningOpen = ref(true)
 
 const chips = computed(() =>
@@ -54,7 +55,14 @@ const displayOutput = computed(() => {
   return liveOutput.value
 })
 
-const showLive = computed(() => busy.value || liveReasoning.value || liveTools.value.length || liveOutput.value)
+const showLive = computed(
+  () =>
+    busy.value ||
+    liveStatus.value ||
+    liveReasoning.value ||
+    liveTools.value.length ||
+    liveOutput.value
+)
 
 watch(
   () => props.agentName,
@@ -71,7 +79,17 @@ function resetLive() {
   liveOutput.value = ''
   liveTools.value = []
   liveRound.value = 0
+  liveStatus.value = ''
   reasoningOpen.value = true
+}
+
+function statusText(ev) {
+  const phase = ev?.phase || ''
+  const detail = ev?.detail || ''
+  if (phase === 'resolving_deps') return '准备中：解析依赖…'
+  if (phase === 'connecting_mcp') return detail ? `准备中：连接 ${detail}…` : '准备中：连接 MCP…'
+  if (phase === 'ready') return '准备完成，开始推理…'
+  return phase ? `准备中：${phase}` : ''
 }
 
 async function focus() {
@@ -91,7 +109,12 @@ function onStreamEvent(ev) {
   if (ev.type === 'start') {
     return
   }
+  if (ev.type === 'status') {
+    liveStatus.value = statusText(ev)
+    return
+  }
   if (ev.type === 'round_start') {
+    liveStatus.value = ''
     liveRound.value = Number(ev.round) || liveRound.value + 1
     return
   }
@@ -160,7 +183,7 @@ async function ask() {
   busy.value = true
   try {
     await api.streamPost(
-      `/runtime/agents/${encodeURIComponent(props.agentName)}/tasks?stream=true&include_trace=true`,
+      `/runtime/agents/${encodeURIComponent(props.agentName)}/tasks?stream=true`,
       { task },
       onStreamEvent
     )
@@ -217,6 +240,7 @@ async function ask() {
         <span>工具调用 {{ payload.tool_calls ?? liveTools.length }} 次</span>
         <span v-if="toolNames.length"> · {{ toolNames.join('、') }}</span>
         <span v-if="liveRound"> · 第 {{ liveRound }} 轮</span>
+        <span v-if="liveStatus"> · {{ liveStatus }}</span>
       </div>
 
       <details v-if="liveReasoning" class="ask-reasoning" :open="reasoningOpen">

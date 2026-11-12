@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-flash"
     router_admin_url: str = "https://ai.xzrobot.com/router"
     router_base_url: str = "https://ai.xzrobot.com/router/v1"
-    agent_max_iterations: int = 100
+    agent_max_iterations: int = 20
 
     # runtime 调用授权：只有这些角色可以调用/执行能力（工具调用、Agent 任务、技能激活、
     # MCP 安装、工作流执行、A2A 委派）。默认仅管理员，可配成 "admin,user" 等。

@@ -1,6 +1,7 @@
 """云端 MCP 桥接：从能力包连接 MCP 服务器，把其工具暴露给 Agent 执行器。"""
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
@@ -45,6 +46,8 @@ class MCPBridge:
         self.tool_names: list[str] = []
         self._gateway_loader = gateway_loader
         self._env = dict(env or {})
+        # 保护 AsyncExitStack / 工具表：握手可并行，注册串行
+        self._register_lock = asyncio.Lock()
 
     async def connect_capability(
         self, mcp_name: str, cap, env: dict[str, str] | None = None,
@@ -128,36 +131,40 @@ class MCPBridge:
         config = dict(config)
         config["env"] = merged_env
         config = attach_platform_env(config, overlay)
+        cm = connect_upstream(config, files)
         try:
             async with asyncio.timeout(CONNECT_TIMEOUT):
-                session = await self._stack.enter_async_context(
-                    connect_upstream(config, files)
-                )
-            tools = (await session.list_tools()).tools
+                # 握手在锁外并行；成功后再挂入共享 ExitStack
+                session = await cm.__aenter__()
+                tools = (await session.list_tools()).tools
         except Exception as exc:  # noqa: BLE001
             from app.services.mcp_gateway import format_connect_error
 
+            with contextlib.suppress(Exception):
+                await cm.__aexit__(None, None, None)
             err = format_connect_error(exc)
             logger.error(f"MCP [{mcp_name}] 连接失败: {err}")
             return {"name": mcp_name, "connected": False, "error": err[:800]}
 
         prefix = f"mcp_{_sanitize(mcp_name)}"
-        # 临时实现目录的清理由 connect_upstream 自身负责
-        self._servers[prefix] = {"name": mcp_name, "session": session, "cwd": None}
-        for tool in tools:
-            exposed = f"{prefix}_{tool.name}"
-            self._tool_map[exposed] = (prefix, tool.name)
-            self.tool_defs.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": exposed,
-                        "description": f"[MCP {mcp_name}] {tool.description or tool.name}",
-                        "parameters": tool.input_schema,
-                    },
-                }
-            )
-            self.tool_names.append(exposed)
+        async with self._register_lock:
+            self._stack.push_async_exit(cm.__aexit__)
+            # 临时实现目录的清理由 connect_upstream 自身负责
+            self._servers[prefix] = {"name": mcp_name, "session": session, "cwd": None}
+            for tool in tools:
+                exposed = f"{prefix}_{tool.name}"
+                self._tool_map[exposed] = (prefix, tool.name)
+                self.tool_defs.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": exposed,
+                            "description": f"[MCP {mcp_name}] {tool.description or tool.name}",
+                            "parameters": tool.input_schema,
+                        },
+                    }
+                )
+                self.tool_names.append(exposed)
         logger.info(f"MCP [{mcp_name}] 已连接，暴露 {len(tools)} 个工具")
         return {"name": mcp_name, "connected": True, "tools": len(tools)}
 
