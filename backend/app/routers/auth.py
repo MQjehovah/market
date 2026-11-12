@@ -96,9 +96,11 @@ async def oidc_callback(db: DbSession, code: str = "", state: str = ""):
     if next_path is None:
         return _sso_login_redirect("SSO 登录状态已失效，请重试")
     try:
-        id_token = sso_auth.exchange_code(code)
+        token_payload = sso_auth.exchange_code(code)
     except sso_auth.SsoAuthError as e:
         return _sso_login_redirect(f"SSO 登录失败：{e}", next_path)
+    id_token = str(token_payload.get("id_token") or "")
+    refresh_token = str(token_payload.get("refresh_token") or "")
     credentials_exc = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="登录状态无效或已过期",
@@ -118,14 +120,21 @@ async def oidc_callback(db: DbSession, code: str = "", state: str = ""):
     # 仅新开户时开通一次默认能力（可自行移除且不会被重新加回）
     if getattr(user, "_provision_defaults", False):
         await ensure_default_on_joins(db, user)
+    # 托管 SSO token：浏览器本地 JWT 会话后续知识检索 OBO 换 gateway（与 agent 对齐）。
+    from app.services.rag_auth import store_sso_tokens
+
+    store_sso_tokens(user, id_token=id_token, refresh_token=refresh_token)
     # id_token 只在这一步还在手里。换个人网关密钥失败不挡登录，下次企业登录再试。
     try:
         router_key = await capture_router_key(id_token)
         if router_key:
             store_router_key(user, router_key)
-            await db.commit()
     except Exception:  # noqa: BLE001
         logger.warning("保存个人模型密钥失败", exc_info=True)
+    try:
+        await db.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("保存 SSO/模型密钥失败", exc_info=True)
         await db.rollback()
     token = create_access_token(user)
     target = (get_settings().sso_redirect_target or "/login").strip() or "/login"

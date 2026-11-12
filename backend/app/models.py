@@ -43,6 +43,9 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # 企业登录时换到的个人网关密钥（Fernet 密文）。试用按这把密钥计费。
     router_key_ciphertext: Mapped[str] = mapped_column(Text, default="")
+    # 企业登录托管的 SSO id_token / refresh_token（Fernet），供工作流知识检索 OBO 换 gateway。
+    sso_id_token_ciphertext: Mapped[str] = mapped_column(Text, default="")
+    sso_refresh_ciphertext: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     capabilities: Mapped[list["Capability"]] = relationship(back_populates="author")

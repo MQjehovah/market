@@ -229,36 +229,107 @@ def build_authorize_url(state: str) -> str:
     return issuer.rstrip("/") + "/authorize?" + urllib.parse.urlencode(params)
 
 
-def exchange_code(code: str) -> str:
-    """authorization_code → token 交换,返回 id_token 字符串。"""
+def _post_token_form(form: dict, *, client_id: str | None = None, client_secret: str | None = None) -> dict:
+    """向 issuer/token POST form，返回 JSON。失败抛 SsoAuthError。"""
     settings = get_settings()
     issuer = (settings.sso_issuer or "").strip()
     if not issuer:
         raise SsoAuthError("SSO not configured")
+    cid = (client_id if client_id is not None else settings.sso_client_id) or ""
+    secret = settings.sso_client_secret if client_secret is None else client_secret
+    body = dict(form)
+    body.setdefault("client_id", cid)
+    if secret:
+        body["client_secret"] = secret
+    data = urllib.parse.urlencode(body).encode("utf-8")
+    req = urllib.request.Request(issuer.rstrip("/") + "/token", data=data, method="POST")
+    if secret:
+        basic = base64.b64encode(f"{cid}:{secret}".encode()).decode("ascii")
+        req.add_header("Authorization", "Basic " + basic)
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError) as e:
+        raise SsoAuthError(f"SSO token 交换失败: {e}") from e
+
+
+def exchange_code(code: str) -> dict:
+    """authorization_code → token 交换,返回完整 token 响应 dict（含 id_token/refresh_token）。"""
+    settings = get_settings()
     form = {
         "grant_type": "authorization_code",
         "code": code,
         "redirect_uri": settings.sso_redirect_uri,
         "client_id": settings.sso_client_id,
     }
-    secret = settings.sso_client_secret
-    if secret:
-        form["client_secret"] = secret
-    data = urllib.parse.urlencode(form).encode("utf-8")
-    req = urllib.request.Request(issuer.rstrip("/") + "/token", data=data, method="POST")
-    if secret:
-        basic = base64.b64encode(f"{settings.sso_client_id}:{secret}".encode()).decode("ascii")
-        req.add_header("Authorization", "Basic " + basic)
-    req.add_header("Content-Type", "application/x-www-form-urlencoded")
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except (OSError, ValueError) as e:
-        raise SsoAuthError(f"SSO token 交换失败: {e}") from e
-    id_token = payload.get("id_token")
-    if not id_token:
+    payload = _post_token_form(form)
+    if not payload.get("id_token"):
         raise SsoAuthError("SSO token 响应缺少 id_token")
-    return id_token
+    return payload
+
+
+# RFC 8693
+TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange"
+TOKEN_TYPE_ID = "urn:ietf:params:oauth:token-type:id_token"
+TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token"
+
+
+def token_exp(token: str) -> float:
+    """不验签解析 JWT exp(秒); 失败返回 0。仅用于本地过期判断, 不用于鉴权。"""
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(part.encode("ascii")))
+        return float(payload.get("exp") or 0)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def refresh_token_grant(refresh_token: str, *, client_id: str | None = None,
+                        client_secret: str | None = None) -> dict:
+    """refresh_token grant: 刷新并轮换, 返回新 token 组 dict(缺 id_token 抛错)。"""
+    token = (refresh_token or "").strip()
+    if not token:
+        raise SsoAuthError("refresh_token 为空")
+    payload = _post_token_form(
+        {"grant_type": "refresh_token", "refresh_token": token},
+        client_id=client_id,
+        client_secret=client_secret,
+    )
+    if not payload.get("id_token"):
+        raise SsoAuthError("SSO refresh 响应缺少 id_token")
+    return payload
+
+
+def exchange_token(
+    subject_token: str,
+    audience: str,
+    *,
+    subject_token_type: str = TOKEN_TYPE_ID,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+) -> str:
+    """RFC 8693 token exchange → 目标受众 access_token。
+
+    subject_token.aud 须等于发起交换的 client_id, audience 须在该客户端白名单内。
+    """
+    sub = (subject_token or "").strip()
+    aud = (audience or "").strip()
+    if not sub or not aud:
+        raise SsoAuthError("token exchange 缺少 subject_token 或 audience")
+    form = {
+        "grant_type": TOKEN_EXCHANGE_GRANT,
+        "subject_token": sub,
+        "subject_token_type": subject_token_type or TOKEN_TYPE_ID,
+        "requested_token_type": TOKEN_TYPE_ACCESS,
+        "audience": aud,
+    }
+    payload = _post_token_form(form, client_id=client_id, client_secret=client_secret)
+    access = payload.get("access_token")
+    if not access:
+        raise SsoAuthError("SSO token exchange 响应缺少 access_token")
+    return access
 
 
 def safe_next_path(raw: str | None) -> str:

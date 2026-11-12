@@ -17,6 +17,7 @@ from app.config import get_settings
 from app.core.sso_auth import SsoAuthError, verify_sso_token
 from app.database import get_db
 from app.models import User
+from app.services.request_auth import set_request_auth
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 logger = logging.getLogger("market.auth")
@@ -72,20 +73,26 @@ async def get_current_user(
     """
     credentials_exc = _credentials_exception()
     settings = get_settings()
+    if not token:
+        raise credentials_exc
     try:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
     except jwt.PyJWTError:
         # 轨1失败：先试服务令牌，再试 SSO
         svc_user = await _resolve_service_token_user(db, token)
         if svc_user is not None:
+            set_request_auth(token, "service_token")
             return svc_user
-        return await _resolve_sso_user(db, token, credentials_exc)
+        user = await _resolve_sso_user(db, token, credentials_exc)
+        set_request_auth(token, "sso")
+        return user
     user_id = payload.get("sub")
     if not user_id:
         raise credentials_exc
     user = await db.get(User, user_id)
     if user is None or not user.is_active:
         raise credentials_exc
+    set_request_auth(token, "jwt")
     return user
 
 

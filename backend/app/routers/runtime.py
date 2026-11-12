@@ -173,7 +173,8 @@ async def mcp_connect(name: str, db: DbSession, user: RuntimeUser):
     user_env: dict[str, str] = {}
     if is_user_bound(cap):
         user_env = await require_user_bound_env(db, cap, user, platform_env=platform_env)
-    bridge = MCPBridge(gateway_loader=_gateway_loader, env=platform_env)
+    owner = f"user:{getattr(user, 'id', '') or ''}"
+    bridge = MCPBridge(gateway_loader=_gateway_loader, env=platform_env, owner_key=owner)
     try:
         info = await bridge.connect_capability(name, cap, user_env=user_env)
         await record_usage(db, user, cap, "mcp_connect", {"tools": len(bridge.tool_defs)})

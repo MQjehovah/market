@@ -455,7 +455,8 @@ async def _run_agent_llm(
         except Exception:  # noqa: BLE001
             return None
 
-    bridge = MCPBridge(gateway_loader=_gateway_loader)
+    owner = f"user:{getattr(user, 'id', '') or ''}"
+    bridge = MCPBridge(gateway_loader=_gateway_loader, owner_key=owner)
     from app.services.capability_secrets import (
         is_service_identity,
         is_user_bound,

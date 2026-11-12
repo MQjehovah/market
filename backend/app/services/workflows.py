@@ -402,22 +402,22 @@ async def _http_request(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str
     return {"status": resp.status_code, "body": body}
 
 
-async def _knowledge_retrieval(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-    """知识库检索：经 MARKET_RAG_URL 调 RAG /api/search；未配置则返回空并提示。"""
-    base = (os.environ.get("MARKET_RAG_URL") or "").rstrip("/")
-    query = str(render_value(params.get("query") or (ctx.get("input") or {}).get("query") or "", ctx) or "")
+async def _knowledge_retrieval(
+    params: dict[str, Any],
+    ctx: dict[str, Any],
+    user: User | None = None,
+) -> dict[str, Any]:
+    """知识库检索：按调用者用户身份 OBO 调 RAG /api/search（与 agent knowledge_search 对齐）。
+
+    不再使用共享 MARKET_RAG_TOKEN；无用户 token / 服务身份 → fail-closed 提示登录。
+    """
+    from app.services.rag_auth import call_rag_search
+
+    query = str(
+        render_value(params.get("query") or (ctx.get("input") or {}).get("query") or "", ctx) or ""
+    )
     top_k = int(params.get("top_k") or 5)
-    if not base:
-        return {"hits": [], "query": query, "note": "未配置知识库（设置 MARKET_RAG_URL 后可检索）"}
-    token = os.environ.get("MARKET_RAG_TOKEN") or ""
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    async with httpx.AsyncClient(timeout=60) as client:
-        resp = await client.post(f"{base}/api/search", json={"query": query, "top_k": top_k}, headers=headers)
-    if resp.status_code >= 400:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"知识库检索失败 {resp.status_code}: {resp.text[:300]}")
-    data = resp.json()
-    hits = data.get("results") if isinstance(data, dict) else data
-    return {"hits": hits or [], "query": query}
+    return await call_rag_search(user, query=query, top_k=top_k)
 
 
 async def _call_mcp(db: AsyncSession, user: User, cap: Capability, params: dict[str, Any]) -> dict[str, Any]:
@@ -458,7 +458,8 @@ async def _call_mcp(db: AsyncSession, user: User, cap: Capability, params: dict[
         # 这里不能让异常被上面的 broad except 吞掉。
         user_env = await require_user_bound_env(db, cap, user, platform_env=env)
 
-    bridge = MCPBridge(gateway_loader=_gw)
+    owner = f"user:{getattr(user, 'id', '') or ''}"
+    bridge = MCPBridge(gateway_loader=_gw, owner_key=owner)
     try:
         info = await bridge.connect_capability(cap.name, cap, env=env, user_env=user_env)
         if not info.get("connected"):
@@ -711,7 +712,7 @@ async def _execute_node(
         val = render_value(p.get("answer") if p.get("answer") is not None else p.get("template"), ctx)
         return {"output": {"answer": val}}
     if ntype == "knowledge_retrieval":
-        return {"output": await _knowledge_retrieval(node.get("params") or {}, ctx)}
+        return {"output": await _knowledge_retrieval(node.get("params") or {}, ctx, user)}
     if ntype == "code":
         from app.services.sandbox import run_code
 

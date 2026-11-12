@@ -1,4 +1,7 @@
-"""云端 MCP 桥接：从能力包连接 MCP 服务器，把其工具暴露给 Agent 执行器。"""
+"""云端 MCP 桥接：从能力包连接 MCP 服务器，把其工具暴露给 Agent 执行器。
+
+跨任务复用见 ``mcp_pool``：同能力+凭据+属主命中池则跳过握手。
+"""
 
 import asyncio
 import contextlib
@@ -11,7 +14,8 @@ import zipfile
 from contextlib import AsyncExitStack
 from typing import Any
 
-from app.services.mcp_gateway import connect_upstream, load_gateway_config_by_name
+from app.services.mcp_gateway import connect_upstream
+from app.services.mcp_pool import get_mcp_pool, make_pool_key, pool_enabled
 from app.storage import get_storage
 
 logger = logging.getLogger("market.mcp_bridge")
@@ -36,9 +40,14 @@ def _read_package(cap) -> dict[str, bytes]:
 
 
 class MCPBridge:
-    """一次 Agent 运行期间管理的 MCP 连接池。"""
+    """一次 Agent/工作流运行期间的 MCP 工具表；上游会话优先租自跨任务池。"""
 
-    def __init__(self, gateway_loader=None, env: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        gateway_loader=None,
+        env: dict[str, str] | None = None,
+        owner_key: str = "",
+    ) -> None:
         self._stack = AsyncExitStack()
         self._servers: dict[str, dict[str, Any]] = {}
         self._tool_map: dict[str, tuple[str, str]] = {}
@@ -46,11 +55,17 @@ class MCPBridge:
         self.tool_names: list[str] = []
         self._gateway_loader = gateway_loader
         self._env = dict(env or {})
+        self._owner_key = (owner_key or "").strip()
         # 保护 AsyncExitStack / 工具表：握手可并行，注册串行
         self._register_lock = asyncio.Lock()
+        # 本桥租用的池键（close 时 release）；非池直连不入此集合
+        self._pooled_keys: set[str] = set()
 
     async def connect_capability(
-        self, mcp_name: str, cap, env: dict[str, str] | None = None,
+        self,
+        mcp_name: str,
+        cap,
+        env: dict[str, str] | None = None,
         user_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """连接一个 MCP 能力包，返回连接结果信息。
@@ -131,26 +146,62 @@ class MCPBridge:
         config = dict(config)
         config["env"] = merged_env
         config = attach_platform_env(config, overlay)
-        cm = connect_upstream(config, files)
+
+        prefix = f"mcp_{_sanitize(mcp_name)}"
+        # 同桥重复 connect 同名：已注册则跳过
+        if prefix in self._servers:
+            return {
+                "name": mcp_name,
+                "connected": True,
+                "tools": sum(1 for p, _ in self._tool_map.values() if p == prefix),
+                "reused": True,
+            }
+
+        pool_key = make_pool_key(mcp_name, config, owner_key=self._owner_key)
+        use_pool = pool_enabled()
+
+        async def _open():
+            cm = connect_upstream(config, files)
+            try:
+                async with asyncio.timeout(CONNECT_TIMEOUT):
+                    session = await cm.__aenter__()
+                    tools = (await session.list_tools()).tools
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await cm.__aexit__(None, None, None)
+                raise
+            return session, cm, tools
+
+        call_lock = None
+        created = True
         try:
-            async with asyncio.timeout(CONNECT_TIMEOUT):
-                # 握手在锁外并行；成功后再挂入共享 ExitStack
-                session = await cm.__aenter__()
-                tools = (await session.list_tools()).tools
+            if use_pool:
+                pooled_entry, created = await get_mcp_pool().acquire(pool_key, _open)
+                session, tools = pooled_entry.session, pooled_entry.tools
+                call_lock = pooled_entry.call_lock
+                pooled = True
+            else:
+                session, cm, tools = await _open()
+                pooled = False
         except Exception as exc:  # noqa: BLE001
             from app.services.mcp_gateway import format_connect_error
 
-            with contextlib.suppress(Exception):
-                await cm.__aexit__(None, None, None)
             err = format_connect_error(exc)
             logger.error(f"MCP [{mcp_name}] 连接失败: {err}")
             return {"name": mcp_name, "connected": False, "error": err[:800]}
 
-        prefix = f"mcp_{_sanitize(mcp_name)}"
         async with self._register_lock:
-            self._stack.push_async_exit(cm.__aexit__)
-            # 临时实现目录的清理由 connect_upstream 自身负责
-            self._servers[prefix] = {"name": mcp_name, "session": session, "cwd": None}
+            if pooled:
+                self._pooled_keys.add(pool_key)
+            else:
+                self._stack.push_async_exit(cm.__aexit__)
+            self._servers[prefix] = {
+                "name": mcp_name,
+                "session": session,
+                "cwd": None,
+                "pool_key": pool_key if pooled else "",
+                "call_lock": call_lock,
+            }
             for tool in tools:
                 exposed = f"{prefix}_{tool.name}"
                 self._tool_map[exposed] = (prefix, tool.name)
@@ -165,8 +216,20 @@ class MCPBridge:
                     }
                 )
                 self.tool_names.append(exposed)
-        logger.info(f"MCP [{mcp_name}] 已连接，暴露 {len(tools)} 个工具")
-        return {"name": mcp_name, "connected": True, "tools": len(tools)}
+        logger.info(
+            "MCP [%s] 已连接（%s%s），暴露 %s 个工具",
+            mcp_name,
+            "池" if pooled else "直连",
+            "命中" if pooled and not created else "",
+            len(tools),
+        )
+        return {
+            "name": mcp_name,
+            "connected": True,
+            "tools": len(tools),
+            "pooled": pooled,
+            "reused": bool(pooled and not created),
+        }
 
     def has_tool(self, name: str) -> bool:
         return name in self._tool_map
@@ -179,10 +242,19 @@ class MCPBridge:
         server = self._servers.get(prefix)
         if server is None:
             return json.dumps({"ok": False, "error": "连接器不可用"}, ensure_ascii=False)
-        try:
-            result = await asyncio.wait_for(
+
+        async def _do_call():
+            return await asyncio.wait_for(
                 server["session"].call_tool(real_name, args), timeout=CALL_TIMEOUT
             )
+
+        try:
+            lock = server.get("call_lock")
+            if lock is not None:
+                async with lock:
+                    result = await _do_call()
+            else:
+                result = await _do_call()
             parts = []
             for item in (result.content if hasattr(result, "content") else []):
                 text = getattr(item, "text", None)
@@ -190,9 +262,19 @@ class MCPBridge:
                     parts.append(str(text))
             return "\n".join(parts) or "执行成功"
         except Exception as exc:  # noqa: BLE001
+            pool_key = server.get("pool_key") or ""
+            if pool_key:
+                with contextlib.suppress(Exception):
+                    await get_mcp_pool().discard(pool_key)
+                self._pooled_keys.discard(pool_key)
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
     async def close(self) -> None:
+        keys = list(self._pooled_keys)
+        self._pooled_keys.clear()
+        for key in keys:
+            with contextlib.suppress(Exception):
+                await get_mcp_pool().release(key)
         try:
             await self._stack.__aexit__(None, None, None)
         except Exception:  # noqa: BLE001
@@ -201,3 +283,7 @@ class MCPBridge:
             cwd = info.get("cwd")
             if cwd:
                 shutil.rmtree(cwd, ignore_errors=True)
+        self._servers.clear()
+        self._tool_map.clear()
+        self.tool_defs.clear()
+        self.tool_names.clear()
