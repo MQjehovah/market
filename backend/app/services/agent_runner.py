@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import logging
+import os
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -132,6 +135,92 @@ def _merge_tool_call_delta(acc: dict[int, dict[str, Any]], tc: dict[str, Any]) -
         )
 
 
+def _stream_coalesce_chars() -> int:
+    """同类型 reasoning/token 合并阈值（字符）；<=0 关闭合并。"""
+    raw = (os.environ.get("STREAM_COALESCE_CHARS") or "48").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 48
+
+
+def _stream_coalesce_ms() -> int:
+    """同类型合并的最长等待（毫秒）；到点或满字符即冲刷。"""
+    raw = (os.environ.get("STREAM_COALESCE_MS") or "40").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 40
+
+
+class _StreamCoalescer:
+    """把高频小片 reasoning/token 合并成较少 SSE 帧，减轻推送压力。"""
+
+    def __init__(self, on_event: EventCallback | None) -> None:
+        self._on_event = on_event
+        self._kind: str | None = None
+        self._parts: list[str] = []
+        self._chars = 0
+        self._max_chars = _stream_coalesce_chars()
+        self._interval = _stream_coalesce_ms() / 1000.0
+        self._flush_at = 0.0
+        self._timer: asyncio.Task | None = None
+        self._lock = asyncio.Lock()
+
+    async def push(self, kind: str, content: str) -> None:
+        if not self._on_event or not content:
+            return
+        if self._max_chars <= 0:
+            await _emit(self._on_event, {"type": kind, "content": content})
+            return
+        async with self._lock:
+            if self._kind and self._kind != kind:
+                await self._flush_unlocked()
+            self._kind = kind
+            self._parts.append(content)
+            self._chars += len(content)
+            if self._chars >= self._max_chars:
+                await self._flush_unlocked()
+                return
+            if self._interval <= 0:
+                return
+            now = time.monotonic()
+            if self._flush_at <= 0:
+                self._flush_at = now + self._interval
+            if self._timer is None or self._timer.done():
+                delay = max(0.0, self._flush_at - now)
+                self._timer = asyncio.create_task(self._delayed_flush(delay))
+
+    async def _delayed_flush(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        await self.flush()
+
+    async def flush(self) -> None:
+        async with self._lock:
+            await self._flush_unlocked()
+
+    async def _flush_unlocked(self) -> None:
+        timer = self._timer
+        self._timer = None
+        self._flush_at = 0.0
+        if timer is not None and not timer.done() and timer is not asyncio.current_task():
+            timer.cancel()
+        if not self._parts or not self._kind or not self._on_event:
+            self._parts.clear()
+            self._chars = 0
+            self._kind = None
+            return
+        text = "".join(self._parts)
+        kind = self._kind
+        self._parts.clear()
+        self._chars = 0
+        self._kind = None
+        await _emit(self._on_event, {"type": kind, "content": text})
+
+
 async def _consume_chat_stream(
     resp: httpx.Response,
     *,
@@ -141,46 +230,50 @@ async def _consume_chat_stream(
     content_parts: list[str] = []
     tool_acc: dict[int, dict[str, Any]] = {}
     saw_tool_calls = False
+    coalescer = _StreamCoalescer(on_event)
     if resp.status_code >= 400:
         body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
             f"LLM 调用失败 {resp.status_code}: {body}",
         )
-    async for raw_line in resp.aiter_lines():
-        line = (raw_line or "").strip()
-        if not line or line.startswith(":") or not line.startswith("data:"):
-            continue
-        data_str = line[5:].strip()
-        if not data_str or data_str == "[DONE]":
-            continue
-        try:
-            chunk = json.loads(data_str)
-        except json.JSONDecodeError:
-            continue
-        choice = (chunk.get("choices") or [{}])[0]
-        delta = choice.get("delta") or {}
-        if not isinstance(delta, dict):
-            continue
+    try:
+        async for raw_line in resp.aiter_lines():
+            line = (raw_line or "").strip()
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            choice = (chunk.get("choices") or [{}])[0]
+            delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                continue
 
-        reasoning = delta.get("reasoning_content")
-        if reasoning is None:
-            reasoning = delta.get("reasoning")
-        if isinstance(reasoning, str) and reasoning:
-            await _emit(on_event, {"type": "reasoning", "content": reasoning})
+            reasoning = delta.get("reasoning_content")
+            if reasoning is None:
+                reasoning = delta.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                await coalescer.push("reasoning", reasoning)
 
-        tcs = delta.get("tool_calls")
-        if isinstance(tcs, list) and tcs:
-            saw_tool_calls = True
-            for tc in tcs:
-                if isinstance(tc, dict):
-                    _merge_tool_call_delta(tool_acc, tc)
+            tcs = delta.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                saw_tool_calls = True
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        _merge_tool_call_delta(tool_acc, tc)
 
-        piece = delta.get("content")
-        if isinstance(piece, str) and piece:
-            content_parts.append(piece)
-            if emit_tokens and not saw_tool_calls:
-                await _emit(on_event, {"type": "token", "content": piece})
+            piece = delta.get("content")
+            if isinstance(piece, str) and piece:
+                content_parts.append(piece)
+                if emit_tokens and not saw_tool_calls:
+                    await coalescer.push("token", piece)
+    finally:
+        await coalescer.flush()
 
     message: dict[str, Any] = {
         "role": "assistant",

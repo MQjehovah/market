@@ -21,8 +21,11 @@ const props = defineProps({
 const question = ref('')
 const busy = ref(false)
 const error = ref('')
+const stopped = ref(false)
 const result = ref(null)
 const inputEl = ref(null)
+/** @type {import('vue').Ref<AbortController | null>} */
+const abortCtrl = ref(null)
 
 const liveReasoning = ref('')
 const liveOutput = ref('')
@@ -67,8 +70,10 @@ const showLive = computed(
 watch(
   () => props.agentName,
   () => {
+    stopAsk()
     question.value = ''
     error.value = ''
+    stopped.value = false
     result.value = null
     resetLive()
   }
@@ -81,6 +86,22 @@ function resetLive() {
   liveRound.value = 0
   liveStatus.value = ''
   reasoningOpen.value = true
+}
+
+function stopAsk() {
+  const ctrl = abortCtrl.value
+  if (ctrl) {
+    ctrl.abort()
+    abortCtrl.value = null
+  }
+}
+
+function isAbortError(e) {
+  return (
+    e?.name === 'AbortError' ||
+    e?.code === 20 ||
+    (typeof DOMException !== 'undefined' && e instanceof DOMException && e.name === 'AbortError')
+  )
 }
 
 function statusText(ev) {
@@ -158,6 +179,10 @@ function onStreamEvent(ev) {
     if (ev.result?.output) liveOutput.value = ev.result.output
     return
   }
+  if (ev.type === 'canceled') {
+    stopped.value = true
+    return
+  }
   if (ev.type === 'error') {
     error.value = ev.error || '执行失败'
   }
@@ -165,6 +190,7 @@ function onStreamEvent(ev) {
 
 async function ask() {
   error.value = ''
+  stopped.value = false
   result.value = null
   resetLive()
   const task = question.value.trim()
@@ -180,19 +206,27 @@ async function ask() {
     error.value = props.blockedHint || '当前不能试用'
     return
   }
+  const ctrl = new AbortController()
+  abortCtrl.value = ctrl
   busy.value = true
   try {
     await api.streamPost(
       `/runtime/agents/${encodeURIComponent(props.agentName)}/tasks?stream=true`,
       { task },
-      onStreamEvent
+      onStreamEvent,
+      { signal: ctrl.signal }
     )
-    if (!result.value && !error.value) {
+    if (!result.value && !error.value && !stopped.value) {
       error.value = '流式结束但未收到结果'
     }
   } catch (e) {
-    error.value = e.message
+    if (isAbortError(e) || ctrl.signal.aborted) {
+      stopped.value = true
+    } else {
+      error.value = e.message
+    }
   } finally {
+    if (abortCtrl.value === ctrl) abortCtrl.value = null
     busy.value = false
   }
 }
@@ -226,15 +260,23 @@ async function ask() {
         :disabled="busy"
         aria-label="试用问题"
       />
+      <button
+        v-if="busy"
+        class="btn"
+        type="button"
+        @click="stopAsk"
+      >停止</button>
       <button class="btn btn-primary" type="submit" :disabled="busy || !canRun">
         {{ busy ? '提问中…' : '提问' }}
       </button>
     </form>
     <p v-if="!canRun && blockedHint" class="muted" style="font-size: 12px; margin: 8px 0 0">{{ blockedHint }}</p>
     <div v-if="error" class="alert alert-error mt-12">{{ error }}</div>
-    <div v-if="showLive || result" class="ask-result mt-12">
+    <div v-if="stopped && !error" class="muted mt-12" style="font-size: 13px">已停止</div>
+    <div v-if="showLive || result || stopped" class="ask-result mt-12">
       <div class="ask-meta muted">
         <span v-if="busy">执行中…</span>
+        <span v-else-if="stopped">已停止</span>
         <span v-else>{{ payload.mode === 'simulated' ? '模拟执行' : '已回答' }}</span>
         <span>·</span>
         <span>工具调用 {{ payload.tool_calls ?? liveTools.length }} 次</span>

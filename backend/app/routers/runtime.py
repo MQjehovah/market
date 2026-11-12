@@ -419,6 +419,13 @@ async def run_agent_task(
                 include_trace=include_trace,
             )
             await queue.put({"type": "done", "result": dumped})
+        except asyncio.CancelledError:
+            # 客户端 Abort / 断开 → StreamingResponse finally 取消本任务
+            try:
+                await queue.put({"type": "canceled"})
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         except HTTPException as exc:
             detail = exc.detail
             err = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)

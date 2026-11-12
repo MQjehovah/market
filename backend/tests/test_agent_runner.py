@@ -1,5 +1,6 @@
 """Agent 真实执行测试：LLM 已配置时任务/工具循环走真实路径（mock 掉 chat 完成接口）。"""
 
+import asyncio
 import io
 import json
 import zipfile
@@ -374,6 +375,41 @@ async def test_runtime_task_stream_tool_events(
 
 
 @pytest.mark.asyncio
+async def test_stream_cancel_emits_canceled_frame():
+    """与 runtime SSE runner 约定一致：CancelledError → canceled 帧再结束。
+
+    浏览器 AbortController 断开后 StreamingResponse finally 会 cancel 后台任务；
+    httpx ASGI 下 aclose 易与挂起的 queue.get 死锁，故在此直接验证取消约定。
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def runner() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            try:
+                await queue.put({"type": "canceled"})
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(runner())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    events = []
+    while True:
+        item = await queue.get()
+        if item is None:
+            break
+        events.append(item)
+    assert events == [{"type": "canceled"}]
+
+
+@pytest.mark.asyncio
 async def test_runtime_task_stream_false_still_json(
     client, publisher_headers, admin_headers, monkeypatch
 ):
@@ -463,6 +499,28 @@ async def test_chat_completion_stream_parses_sse(monkeypatch):
     assert "tool_calls" not in msg
     assert any(e["type"] == "reasoning" and e["content"] == "思考" for e in events)
     assert "".join(e["content"] for e in events if e["type"] == "token") == "你好"
+
+
+@pytest.mark.asyncio
+async def test_stream_coalescer_merges_same_type(monkeypatch):
+    """同类型小片合并；切换类型或结束时冲刷。"""
+    monkeypatch.setenv("STREAM_COALESCE_CHARS", "4")
+    monkeypatch.setenv("STREAM_COALESCE_MS", "0")
+    events = []
+
+    async def on_event(ev):
+        events.append(ev)
+
+    c = agent_runner._StreamCoalescer(on_event)
+    await c.push("token", "你")
+    await c.push("token", "好")
+    assert events == []  # 2 < 4，未冲刷
+    await c.push("token", "呀呀")  # 累计 4 → 冲刷
+    assert len(events) == 1
+    assert events[0] == {"type": "token", "content": "你好呀呀"}
+    await c.push("reasoning", "想")
+    await c.flush()
+    assert events[-1] == {"type": "reasoning", "content": "想"}
 
 
 @pytest.mark.asyncio

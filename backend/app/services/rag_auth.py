@@ -168,7 +168,8 @@ async def call_rag_search(
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
-    payload = {"query": query, "top_k": top_k}
+    # mode=fast：跳 rewrite/实体/图扩展，与 agent knowledge_search 对齐降延迟
+    payload = {"query": query, "top_k": top_k, "mode": "fast"}
 
     async with httpx.AsyncClient(timeout=60) as client:
         resp = await client.post(f"{base}/api/search", json=payload, headers=headers)

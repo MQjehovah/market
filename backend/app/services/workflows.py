@@ -859,6 +859,7 @@ async def _run_schedule(
                     raise
             attempt += 1
         if isinstance(result, dict) and result.get("wait"):
+            # 审批等待必须落库，便于断线后续跑；普通成功节点改由波次末统一 commit
             node_states[nid] = "waiting"
             await db.commit()
             return {"nid": nid, "wait": result["wait"], "exc": None}
@@ -874,7 +875,6 @@ async def _run_schedule(
             for ei in outgoing[nid]:
                 cond = str(edges[ei].get("condition") or "").strip().lower()
                 edge_active[ei] = (cond == "") or (cond == branch)
-        await db.commit()
         return {"nid": nid, "wait": None, "exc": None}
 
     try:
@@ -914,13 +914,14 @@ async def _run_schedule(
                 if all(node_states[s] == "succeeded" for s in srcs):
                     ready.append(nid)
             if not ready:
+                # 仅跳过推进时不单独 commit，由后续波次/收尾落库
                 if progressed:
-                    await db.commit()
                     continue
                 break
 
             for nid in ready:
                 node_states[nid] = "running"
+            # 每波开始落一次 running，供进度查询；节点成功不再逐个 commit
             await db.commit()
 
             sem = asyncio.Semaphore(_MAX_PARALLEL)

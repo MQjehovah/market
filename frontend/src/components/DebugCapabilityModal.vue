@@ -19,8 +19,11 @@ const textInput = ref('')
 const mode = ref('form')
 const result = ref(null)
 const error = ref('')
+const stopped = ref(false)
 const busy = ref(false)
 const copied = ref(false)
+/** @type {import('vue').Ref<AbortController | null>} */
+const abortCtrl = ref(null)
 const liveReasoning = ref('')
 const liveOutput = ref('')
 const liveTools = ref([])
@@ -95,9 +98,27 @@ function statusText(ev) {
   return phase ? `准备中：${phase}` : ''
 }
 
+function stopRun() {
+  const ctrl = abortCtrl.value
+  if (ctrl) {
+    ctrl.abort()
+    abortCtrl.value = null
+  }
+}
+
+function isAbortError(e) {
+  return (
+    e?.name === 'AbortError' ||
+    e?.code === 20 ||
+    (typeof DOMException !== 'undefined' && e instanceof DOMException && e.name === 'AbortError')
+  )
+}
+
 function reset() {
+  stopRun()
   result.value = null
   error.value = ''
+  stopped.value = false
   busy.value = false
   copied.value = false
   resetLive()
@@ -288,6 +309,10 @@ function onAgentStreamEvent(ev) {
     if (envelope.output) liveOutput.value = envelope.output
     return
   }
+  if (ev.type === 'canceled') {
+    stopped.value = true
+    return
+  }
   if (ev.type === 'error') {
     error.value = ev.error || '执行失败'
   }
@@ -295,10 +320,13 @@ function onAgentStreamEvent(ev) {
 
 async function run() {
   error.value = ''
+  stopped.value = false
   result.value = null
   resetLive()
   const cap = props.cap
   if (!cap) return
+  const ctrl = isAgentLike.value ? new AbortController() : null
+  if (ctrl) abortCtrl.value = ctrl
   busy.value = true
   try {
     const name = encodeURIComponent(cap.name)
@@ -306,9 +334,10 @@ async function run() {
       await api.streamPost(
         `/runtime/agents/${name}/tasks?stream=true`,
         { task: textInput.value },
-        onAgentStreamEvent
+        onAgentStreamEvent,
+        { signal: ctrl.signal }
       )
-      if (!result.value && !error.value) {
+      if (!result.value && !error.value && !stopped.value) {
         error.value = '流式结束但未收到结果'
       }
       return
@@ -330,8 +359,13 @@ async function run() {
     }
     result.value = await api.post(path, payload)
   } catch (e) {
-    error.value = e.message
+    if (ctrl && (isAbortError(e) || ctrl.signal.aborted)) {
+      stopped.value = true
+    } else {
+      error.value = e.message
+    }
   } finally {
+    if (ctrl && abortCtrl.value === ctrl) abortCtrl.value = null
     busy.value = false
   }
 }
@@ -594,17 +628,22 @@ function stepBadge(name) {
         <span class="muted" style="font-size: 12px">调用会计入用量；需为管理员、能力作者或已加入者</span>
         <div class="flex" style="gap: 10px">
           <button class="btn" @click="emit('close')">关闭</button>
+          <button v-if="busy && isAgentLike" class="btn" type="button" @click="stopRun">停止</button>
           <button v-if="!isMcp" class="btn btn-primary" :disabled="busy" @click="run">{{ busy ? '执行中…' : '执行' }}</button>
         </div>
       </div>
 
+      <div v-if="stopped && !error && !busy" class="muted mt-12" style="font-size: 13px">已停止</div>
       <div
-        v-if="isAgentLike && (busy || liveStatus || liveReasoning || liveTools.length || liveOutput) && !result"
+        v-if="isAgentLike && (busy || stopped || liveStatus || liveReasoning || liveTools.length || liveOutput) && !result"
         class="result mt-16"
       >
         <div class="flex-between">
           <h4 style="margin: 0">
-            执行中{{ liveRound ? ` · 第 ${liveRound} 轮` : '' }}{{ liveStatus ? ` · ${liveStatus}` : '' }}
+            <template v-if="busy">执行中</template>
+            <template v-else-if="stopped">已停止</template>
+            <template v-else>执行中</template>
+            {{ liveRound ? ` · 第 ${liveRound} 轮` : '' }}{{ liveStatus ? ` · ${liveStatus}` : '' }}
           </h4>
           <span class="muted" style="font-size: 12px">流式推送</span>
         </div>
