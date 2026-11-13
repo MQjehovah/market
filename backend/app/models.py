@@ -282,13 +282,19 @@ class WorkflowExecution(Base):
         String(36), ForeignKey("capabilities.id"), index=True
     )
     state: Mapped[str] = mapped_column(String(20), default="pending", index=True)
-    # pending | running | succeeded | failed | canceled
+    # pending | running | succeeded | failed | canceled | waiting
     input_data: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
     outputs: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
     node_states: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
     error: Mapped[str] = mapped_column(Text, default="")
     conversation_id: Mapped[str] = mapped_column(String(36), default="", index=True)
     runtime: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
+    # 可观测：started/finished/duration；嵌套：parent_execution_id；失败节点
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    failed_node_id: Mapped[str] = mapped_column(String(128), default="")
+    parent_execution_id: Mapped[str] = mapped_column(String(36), default="", index=True)
     created_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -515,6 +521,8 @@ class OboCall(Base):
     force_retry: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[str] = mapped_column(Text, default="")
     conversation_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    execution_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    # 工作流执行 id（knowledge 节点 OBO 关联）；非工作流路径为空
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), index=True
     )

@@ -804,8 +804,15 @@ class WorkflowExecutionOut(BaseModel):
     outputs: dict[str, Any]
     node_outputs: dict[str, Any] = Field(default_factory=dict)
     node_states: dict[str, Any]
+    node_metrics: dict[str, Any] = Field(default_factory=dict)
+    timeline: list[dict[str, Any]] = Field(default_factory=list)
     pending: list[dict[str, Any]] = Field(default_factory=list)
     error: str = ""
+    duration_ms: int = 0
+    failed_node_id: str = ""
+    parent_execution_id: str = ""
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
     created_by: str
     created_at: datetime
     updated_at: datetime

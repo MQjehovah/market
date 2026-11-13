@@ -1,13 +1,16 @@
 """工作流 API：JSON 创建草稿包、执行、查询、取消。"""
 
+import asyncio
 import io
 import json
 import zipfile
 from datetime import datetime
+from typing import Any
 
 import hmac
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, select
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -39,6 +42,7 @@ from app.schemas import (
 from app.services.capabilities import ensure_name_ownership, normalize_cap_name, to_capability_out
 from app.services.marketplace import resolve_capability
 from app.services.workflow_triggers import gitlab_trigger_input
+from app.services import workflow_cancel
 from app.services.workflows import (
     execute_workflow,
     extract_run_meta,
@@ -49,6 +53,10 @@ from app.services.workflows import (
 from app.storage import get_storage
 
 router = APIRouter(prefix="/api", tags=["workflows"])
+
+
+def _sse_frame(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
 def _workflow_zip(workflow: dict) -> bytes:
@@ -207,7 +215,13 @@ async def update_workflow(cap_id: str, data: WorkflowUpdate, db: DbSession, user
 
 
 @router.post("/workflows/{cap_id}/test", response_model=WorkflowExecutionOut)
-async def test_workflow(cap_id: str, data: WorkflowExecuteRequest, db: DbSession, user: CurrentUser):
+async def test_workflow(
+    cap_id: str,
+    data: WorkflowExecuteRequest,
+    db: DbSession,
+    user: CurrentUser,
+    stream: bool = Query(False),
+):
     """试运行当前草稿定义：作者/管理员可直接执行，不要求发布。"""
     cap = await _get_workflow_cap(db, cap_id)
     await _require_workflow_owner(db, cap, user)
@@ -215,11 +229,14 @@ async def test_workflow(cap_id: str, data: WorkflowExecuteRequest, db: DbSession
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "请先保存画布，再试运行"
         )
-    execution = await execute_workflow(db, user, cap, data.input)
+    if stream:
+        return await _stream_execution(db, user, cap, data.input)
+    execution = await execute_workflow(db, user, cap, data.input, run_mode="sync")
     return _to_out(execution, cap)
 
 
 def _to_out(ex: WorkflowExecution, cap: Capability | None) -> WorkflowExecutionOut:
+    rt = ex.runtime or {}
     return WorkflowExecutionOut(
         id=ex.id,
         workflow_id=ex.workflow_id,
@@ -227,23 +244,120 @@ def _to_out(ex: WorkflowExecution, cap: Capability | None) -> WorkflowExecutionO
         state=ex.state,
         input_data=ex.input_data or {},
         outputs=ex.outputs or {},
-        node_outputs=(ex.runtime or {}).get("node_outputs") or (ex.outputs or {}),
+        node_outputs=rt.get("node_outputs") or (ex.outputs or {}),
         node_states=ex.node_states or {},
-        pending=(ex.runtime or {}).get("pending") or [],
+        node_metrics=rt.get("node_metrics") or {},
+        timeline=rt.get("timeline") or [],
+        pending=rt.get("pending") or [],
         error=ex.error or "",
+        duration_ms=int(getattr(ex, "duration_ms", 0) or 0),
+        failed_node_id=getattr(ex, "failed_node_id", "") or "",
+        parent_execution_id=getattr(ex, "parent_execution_id", "") or "",
+        started_at=getattr(ex, "started_at", None),
+        finished_at=getattr(ex, "finished_at", None),
         created_by=ex.created_by,
         created_at=ex.created_at,
         updated_at=ex.updated_at,
     )
 
 
+async def _stream_execution(
+    db,
+    user,
+    cap: Capability,
+    input_data: dict[str, Any],
+    conversation: WorkflowConversation | None = None,
+    *,
+    chat: bool = False,
+):
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+    async def on_progress(event: dict[str, Any]) -> None:
+        await queue.put(event)
+
+    async def runner() -> None:
+        try:
+            execution = await execute_workflow(
+                db,
+                user,
+                cap,
+                input_data,
+                conversation=conversation,
+                on_progress=on_progress,
+                run_mode="stream",
+            )
+            out = _to_out(execution, cap)
+            payload: dict[str, Any] = {
+                "type": "done",
+                "execution": out.model_dump(mode="json"),
+                "state": execution.state,
+            }
+            if chat and conversation is not None:
+                raw = execution.outputs or {}
+                payload["conversation_id"] = conversation.id
+                payload["answer"] = str(raw.get("_answer") or "")
+                payload["outputs"] = {k: v for k, v in raw.items() if k != "_answer"}
+                payload["variables"] = dict(conversation.variables or {})
+                payload["error"] = execution.error or ""
+            await queue.put(payload)
+        except asyncio.CancelledError:
+            try:
+                await queue.put({"type": "canceled"})
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        except HTTPException as exc:
+            detail = exc.detail
+            err = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+            await queue.put({"type": "error", "error": err})
+        except Exception as exc:  # noqa: BLE001
+            await queue.put({"type": "error", "error": str(exc)[:500]})
+        finally:
+            await queue.put(None)
+
+    async def event_gen():
+        task = asyncio.create_task(runner())
+        try:
+            yield _sse_frame({"type": "start", "workflow": cap.name})
+            while True:
+                event = await queue.get()
+                if event is None:
+                    break
+                yield _sse_frame(event)
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post("/runtime/workflows/{name}/executions", response_model=WorkflowExecutionOut)
-async def run_workflow(name: str, data: WorkflowExecuteRequest, db: DbSession, user: CurrentUser):
+async def run_workflow(
+    name: str,
+    data: WorkflowExecuteRequest,
+    db: DbSession,
+    user: CurrentUser,
+    stream: bool = Query(False),
+):
     cap = await resolve_capability(db, user, name)
     await require_workflow_run(user, cap, db)
     if cap.type != "workflow":
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"能力 {name} 不是工作流")
-    execution = await execute_workflow(db, user, cap, data.input)
+    if stream:
+        return await _stream_execution(db, user, cap, data.input)
+    execution = await execute_workflow(db, user, cap, data.input, run_mode="sync")
     return _to_out(execution, cap)
 
 
@@ -358,7 +472,13 @@ def _conv_out(conv: WorkflowConversation, workflow_name: str = "") -> WorkflowCo
 
 
 @router.post("/runtime/workflows/{name}/chat", response_model=WorkflowChatOut)
-async def chat_workflow(name: str, data: WorkflowChatRequest, db: DbSession, user: CurrentUser):
+async def chat_workflow(
+    name: str,
+    data: WorkflowChatRequest,
+    db: DbSession,
+    user: CurrentUser,
+    stream: bool = Query(False),
+):
     """会话模式（chatflow）：按 conversation_id 持久化会话变量与多轮历史。"""
     cap = await resolve_capability(db, user, name)
     await require_workflow_run(user, cap, db)
@@ -376,7 +496,13 @@ async def chat_workflow(name: str, data: WorkflowChatRequest, db: DbSession, use
         db.add(conv)
         await db.flush()
     input_data = {"query": data.query, **(data.inputs or {})}
-    execution = await execute_workflow(db, user, cap, input_data, conversation=conv)
+    if stream:
+        return await _stream_execution(
+            db, user, cap, input_data, conversation=conv, chat=True
+        )
+    execution = await execute_workflow(
+        db, user, cap, input_data, conversation=conv, run_mode="sync"
+    )
     raw_outputs = execution.outputs or {}
     return WorkflowChatOut(
         conversation_id=conv.id,
@@ -559,10 +685,15 @@ async def cancel_execution(exec_id: str, db: DbSession, user: CurrentUser):
     if user.role != "admin" and execution.created_by != user.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权限取消该执行记录")
     if execution.state in ("pending", "running"):
+        # 先通知进程内调度中断，再落库（跑中的 gather 会收到 cancel）
+        workflow_cancel.request_cancel(execution.id)
         execution.state = "canceled"
+        rt = dict(execution.runtime or {})
+        rt["cancel_requested"] = True
+        execution.runtime = rt
         for nid, st in (execution.node_states or {}).items():
             if st in ("pending", "running"):
-                execution.node_states[nid] = "skipped"
+                execution.node_states[nid] = "canceled"
         await db.commit()
         await db.refresh(execution)
     cap = await db.get(Capability, execution.workflow_id)

@@ -98,7 +98,17 @@ function statusText(ev) {
   return phase ? `准备中：${phase}` : ''
 }
 
-function stopRun() {
+const wfExecId = ref('')
+
+async function stopRun() {
+  const eid = wfExecId.value
+  if (eid) {
+    try {
+      await api.post(`/runtime/workflows/executions/${eid}/cancel`, {})
+    } catch {
+      /* ignore */
+    }
+  }
   const ctrl = abortCtrl.value
   if (ctrl) {
     ctrl.abort()
@@ -325,7 +335,7 @@ async function run() {
   resetLive()
   const cap = props.cap
   if (!cap) return
-  const ctrl = isAgentLike.value ? new AbortController() : null
+  const ctrl = isAgentLike.value || isWorkflow.value ? new AbortController() : null
   if (ctrl) abortCtrl.value = ctrl
   busy.value = true
   try {
@@ -342,6 +352,38 @@ async function run() {
       }
       return
     }
+    if (isWorkflow.value) {
+      liveStatus.value = '工作流启动…'
+      wfExecId.value = ''
+      await api.streamPost(
+        `/runtime/workflows/${name}/executions?stream=true`,
+        { input: JSON.parse(jsonInput.value || '{}') },
+        (ev) => {
+          if (!ev || !ev.type) return
+          if (ev.type === 'execution_start' && ev.execution_id) {
+            wfExecId.value = ev.execution_id
+          }
+          if (ev.type === 'wave' && Array.isArray(ev.ready)) {
+            liveStatus.value = `运行中：${ev.ready.join(', ')}`
+          }
+          if (ev.type === 'node_end') {
+            liveStatus.value = `节点 ${ev.node_id} → ${ev.status || 'done'}`
+          }
+          if (ev.type === 'done' && ev.execution) {
+            result.value = { ok: true, action: 'workflow_execute', result: ev.execution }
+            liveStatus.value = ev.state || ev.execution.state || 'done'
+            wfExecId.value = ev.execution.id || wfExecId.value
+          }
+          if (ev.type === 'error') {
+            error.value = ev.error || '执行失败'
+            if (ev.execution) result.value = { ok: false, result: ev.execution }
+          }
+          if (ev.type === 'canceled') stopped.value = true
+        },
+        { signal: ctrl.signal }
+      )
+      return
+    }
     let path = ''
     let payload = {}
     if (isTool.value) {
@@ -350,9 +392,6 @@ async function run() {
     } else if (isSkill.value) {
       path = `/runtime/skills/${name}/activate`
       payload = { context: textInput.value }
-    } else if (isWorkflow.value) {
-      path = `/runtime/workflows/${name}/executions`
-      payload = { input: JSON.parse(jsonInput.value || '{}') }
     } else {
       path = `/runtime/mcp/${name}/install`
       payload = { config: JSON.parse(jsonInput.value || '{}') }
@@ -628,14 +667,14 @@ function stepBadge(name) {
         <span class="muted" style="font-size: 12px">调用会计入用量；需为管理员、能力作者或已加入者</span>
         <div class="flex" style="gap: 10px">
           <button class="btn" @click="emit('close')">关闭</button>
-          <button v-if="busy && isAgentLike" class="btn" type="button" @click="stopRun">停止</button>
+          <button v-if="busy && (isAgentLike || isWorkflow)" class="btn" type="button" @click="stopRun">停止</button>
           <button v-if="!isMcp" class="btn btn-primary" :disabled="busy" @click="run">{{ busy ? '执行中…' : '执行' }}</button>
         </div>
       </div>
 
       <div v-if="stopped && !error && !busy" class="muted mt-12" style="font-size: 13px">已停止</div>
       <div
-        v-if="isAgentLike && (busy || stopped || liveStatus || liveReasoning || liveTools.length || liveOutput) && !result"
+        v-if="(isAgentLike || isWorkflow) && (busy || stopped || liveStatus || liveReasoning || liveTools.length || liveOutput) && !result"
         class="result mt-16"
       >
         <div class="flex-between">

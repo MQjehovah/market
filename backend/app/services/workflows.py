@@ -16,6 +16,7 @@
 """
 
 import asyncio
+import contextlib
 import contextvars
 import io
 import json
@@ -23,6 +24,7 @@ import os
 import re
 import time
 import zipfile
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -42,6 +44,8 @@ from app.services.marketplace import (
     record_usage,
     resolve_capability,
 )
+from app.services import workflow_cancel, workflow_obs
+from app.services.workflow_obs import ProgressSink
 from app.storage import get_storage
 
 _TEMPLATE_RE = re.compile(r"\$\{([^}]+)\}")
@@ -417,7 +421,14 @@ async def _knowledge_retrieval(
         render_value(params.get("query") or (ctx.get("input") or {}).get("query") or "", ctx) or ""
     )
     top_k = int(params.get("top_k") or 5)
-    return await call_rag_search(user, query=query, top_k=top_k)
+    sys = ctx.get("sys") if isinstance(ctx.get("sys"), dict) else {}
+    return await call_rag_search(
+        user,
+        query=query,
+        top_k=top_k,
+        conversation_id=str(sys.get("conversation_id") or ""),
+        execution_id=str(sys.get("execution_id") or ""),
+    )
 
 
 async def _call_mcp(db: AsyncSession, user: User, cap: Capability, params: dict[str, Any]) -> dict[str, Any]:
@@ -530,10 +541,16 @@ async def _execute_node(
         sub_input = render_value((node.get("params") or {}).get("input") or {}, ctx)
         if not isinstance(sub_input, dict):
             sub_input = {"input": sub_input}
-        sub = await execute_workflow(db, user, sub_cap, sub_input)
+        parent_id = ""
+        sys = ctx.get("sys") if isinstance(ctx.get("sys"), dict) else {}
+        parent_id = str(sys.get("execution_id") or "")
+        sub = await execute_workflow(
+            db, user, sub_cap, sub_input, parent_execution_id=parent_id
+        )
         return {
             "output": {
                 "execution_id": sub.id,
+                "child_execution_id": sub.id,
                 "state": sub.state,
                 "outputs": sub.outputs,
                 "error": sub.error or "",
@@ -793,6 +810,7 @@ def _build_ctx(
     history: list[dict[str, str]],
     conv_vars: dict[str, Any],
     conversation_id: str = "",
+    execution_id: str = "",
 ) -> dict[str, Any]:
     return {
         "input": input_data,
@@ -801,6 +819,7 @@ def _build_ctx(
             "now": time.strftime("%Y-%m-%d %H:%M:%S"),
             "history": history,
             "conversation_id": conversation_id,
+            "execution_id": execution_id,
         },
         "history": history,
         "conversation": dict(conv_vars or {}),
@@ -819,6 +838,9 @@ async def _run_schedule(
     execution: WorkflowExecution,
     overall_timeout: int = 0,
     on_error: str = "fail",
+    *,
+    on_progress: ProgressSink | None = None,
+    t0_mono: float | None = None,
 ) -> None:
     """推进 DAG 直到完成 / 失败 / 出现审批等待；就地更新 state。
 
@@ -829,48 +851,140 @@ async def _run_schedule(
     edge_active = state["edge_active"]
     outputs = state["outputs"]
     pending: list[dict[str, Any]] = state.setdefault("pending", [])
+    t0 = t0_mono if t0_mono is not None else time.monotonic()
+    wave_tasks: list[asyncio.Task] = []
 
     def _skip_downstream() -> None:
         for nid, st in node_states.items():
-            if st == "pending":
+            if st in ("pending", "running"):
                 node_states[nid] = "skipped"
+
+    def _canceled() -> bool:
+        return (
+            execution.state == "canceled"
+            or workflow_cancel.is_canceled(execution.id)
+        )
 
     async def _run_one(nid: str) -> dict[str, Any]:
         node = nodes[nid]
+        ntype = _canon_type(node["type"])
         node_timeout = int(node.get("timeout_seconds") or 120)
         retries = int(node.get("retries") or 0)
         attempt = 0
+        started = time.monotonic()
+        params_preview = workflow_obs.preview_value(node.get("params") or {})
+        result: dict[str, Any] = {}
         while True:
+            if _canceled():
+                node_states[nid] = "canceled"
+                workflow_obs.mark_node_end(
+                    execution, node_id=nid, status="canceled", started_mono=started
+                )
+                return {"nid": nid, "wait": None, "exc": None, "canceled": True}
+            attempt += 1
+            workflow_obs.mark_node_start(
+                execution,
+                node_id=nid,
+                node_type=ntype,
+                input_preview=params_preview,
+                attempt=attempt,
+            )
+            await workflow_obs.emit(
+                on_progress,
+                {"type": "node_start", "node_id": nid, "attempt": attempt, "node_type": ntype},
+            )
             try:
                 result = await asyncio.wait_for(
                     _execute_node(db, user, node, ctx), timeout=node_timeout
                 )
                 break
+            except asyncio.CancelledError:
+                node_states[nid] = "canceled"
+                workflow_obs.mark_node_end(
+                    execution, node_id=nid, status="canceled", started_mono=started
+                )
+                raise
             except asyncio.TimeoutError:
                 node_states[nid] = "timeout"
-                if attempt >= retries:
+                if attempt > retries:
+                    workflow_obs.mark_node_end(
+                        execution,
+                        node_id=nid,
+                        status="timeout",
+                        started_mono=started,
+                        error=f"超时>{node_timeout}s",
+                    )
                     raise HTTPException(
                         status.HTTP_504_GATEWAY_TIMEOUT,
                         f"节点 {nid} 执行超时（>{node_timeout}s）",
                     )
-            except HTTPException:
+            except HTTPException as exc:
                 node_states[nid] = "failed"
-                if attempt >= retries:
+                if attempt > retries:
+                    detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+                    workflow_obs.mark_node_end(
+                        execution,
+                        node_id=nid,
+                        status="failed",
+                        started_mono=started,
+                        error=detail,
+                    )
                     raise
-            attempt += 1
+            except Exception as exc:  # noqa: BLE001
+                node_states[nid] = "failed"
+                if attempt > retries:
+                    workflow_obs.mark_node_end(
+                        execution,
+                        node_id=nid,
+                        status="failed",
+                        started_mono=started,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    raise
         if isinstance(result, dict) and result.get("wait"):
-            # 审批等待必须落库，便于断线后续跑；普通成功节点改由波次末统一 commit
             node_states[nid] = "waiting"
+            workflow_obs.mark_node_end(
+                execution, node_id=nid, status="waiting", started_mono=started
+            )
             await db.commit()
+            await workflow_obs.emit(
+                on_progress, {"type": "node_end", "node_id": nid, "status": "waiting"}
+            )
             return {"nid": nid, "wait": result["wait"], "exc": None}
         node_output = result.get("output") or {}
         outputs[nid] = node_output
         ctx[nid] = node_output
         node_states[nid] = "succeeded"
-        if _canon_type(node["type"]) in ("if_else", "question_classifier"):
+        detail: dict[str, Any] = {}
+        if isinstance(node_output, dict):
+            if node_output.get("child_execution_id") or node_output.get("execution_id"):
+                detail["child_execution_id"] = (
+                    node_output.get("child_execution_id")
+                    or node_output.get("execution_id")
+                )
+            if node_output.get("task_id"):
+                detail["a2a_task_id"] = node_output.get("task_id")
+        workflow_obs.mark_node_end(
+            execution,
+            node_id=nid,
+            status="succeeded",
+            started_mono=started,
+            output_preview=workflow_obs.preview_value(node_output),
+            detail=detail or None,
+        )
+        await workflow_obs.emit(
+            on_progress,
+            {
+                "type": "node_end",
+                "node_id": nid,
+                "status": "succeeded",
+                "detail": detail,
+            },
+        )
+        if ntype in ("if_else", "question_classifier"):
             branch = str(
                 result.get("branch")
-                or ("true" if _canon_type(node["type"]) == "if_else" else "")
+                or ("true" if ntype == "if_else" else "")
             ).strip().lower()
             for ei in outgoing[nid]:
                 cond = str(edges[ei].get("condition") or "").strip().lower()
@@ -879,13 +993,18 @@ async def _run_schedule(
 
     try:
         while True:
-            if execution.state == "canceled":
+            if _canceled():
+                execution.state = "canceled"
+                rt = workflow_obs.ensure_runtime(execution)
+                rt["cancel_requested"] = True
+                _skip_downstream()
+                workflow_obs.append_timeline(
+                    execution, {"type": "canceled", "status": "canceled"}
+                )
+                await workflow_obs.emit(on_progress, {"type": "canceled"})
                 break
             if overall_timeout:
-                elapsed = (
-                    execution.updated_at.astimezone() - execution.created_at.astimezone()
-                ).total_seconds()
-                if elapsed >= overall_timeout:
+                if (time.monotonic() - t0) >= overall_timeout:
                     execution.state = "failed"
                     execution.error = f"工作流超时（>{overall_timeout}s）"
                     _skip_downstream()
@@ -905,7 +1024,10 @@ async def _run_schedule(
                     progressed = True
                     continue
                 srcs = [edges[ei]["from"] for ei in active_inc]
-                if any(node_states[s] in ("failed", "skipped", "timeout") for s in srcs):
+                if any(
+                    node_states[s] in ("failed", "skipped", "timeout", "canceled")
+                    for s in srcs
+                ):
                     node_states[nid] = "skipped"
                     for ei in outgoing[nid]:
                         edge_active[ei] = False
@@ -914,15 +1036,20 @@ async def _run_schedule(
                 if all(node_states[s] == "succeeded" for s in srcs):
                     ready.append(nid)
             if not ready:
-                # 仅跳过推进时不单独 commit，由后续波次/收尾落库
                 if progressed:
                     continue
                 break
 
             for nid in ready:
                 node_states[nid] = "running"
-            # 每波开始落一次 running，供进度查询；节点成功不再逐个 commit
             await db.commit()
+            workflow_obs.append_timeline(
+                execution,
+                {"type": "wave_commit", "detail": {"ready": list(ready)}},
+            )
+            await workflow_obs.emit(
+                on_progress, {"type": "wave", "ready": list(ready), "node_states": dict(node_states)}
+            )
 
             sem = asyncio.Semaphore(_MAX_PARALLEL)
 
@@ -930,13 +1057,36 @@ async def _run_schedule(
                 async with sem:
                     try:
                         return await _run_one(nid)
+                    except asyncio.CancelledError:
+                        return {"nid": nid, "wait": None, "exc": None, "canceled": True}
                     except Exception as exc:  # noqa: BLE001
                         return {"nid": nid, "wait": None, "exc": exc}
 
-            results = await asyncio.gather(*[_guarded(nid) for nid in ready])
+            wave_tasks = [asyncio.create_task(_guarded(nid)) for nid in ready]
+            # 取消协作：Event 置位时取消本波 tasks
+            cancel_ev = workflow_cancel.register(execution.id)
+
+            async def _watch_cancel() -> None:
+                await cancel_ev.wait()
+                for t in wave_tasks:
+                    if not t.done():
+                        t.cancel()
+
+            watcher = asyncio.create_task(_watch_cancel())
+            try:
+                results = await asyncio.gather(*wave_tasks)
+            finally:
+                watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await watcher
+                wave_tasks = []
+
             fatal = False
             for res in results:
                 nid = res["nid"]
+                if res.get("canceled"):
+                    node_states[nid] = "canceled"
+                    continue
                 if res.get("wait"):
                     info = dict(res["wait"])
                     info.setdefault("execution_id", execution.id)
@@ -946,7 +1096,7 @@ async def _run_schedule(
                 exc = res.get("exc")
                 if exc is None:
                     continue
-                if node_states.get(nid) not in ("failed", "timeout"):
+                if node_states.get(nid) not in ("failed", "timeout", "canceled"):
                     node_states[nid] = "failed"
                 for ei in outgoing[nid]:
                     edge_active[ei] = False
@@ -955,10 +1105,17 @@ async def _run_schedule(
                     if isinstance(exc, HTTPException)
                     else f"{type(exc).__name__}: {exc}"
                 )
+                if not execution.failed_node_id:
+                    execution.failed_node_id = nid
                 if on_error != "continue":
                     execution.error = f"节点 {nid} 失败：{msg}"
                     fatal = True
+            execution.node_states = node_states
             await db.commit()
+            if _canceled():
+                execution.state = "canceled"
+                _skip_downstream()
+                break
             if fatal:
                 execution.state = "failed"
                 _skip_downstream()
@@ -967,6 +1124,9 @@ async def _run_schedule(
         waiting = [nid for nid, st in node_states.items() if st == "waiting"]
         if waiting:
             execution.state = "waiting"
+            await workflow_obs.emit(
+                on_progress, {"type": "waiting", "nodes": waiting, "pending": pending}
+            )
         elif execution.state == "running":
             execution.state = "succeeded"
     except Exception as exc:  # noqa: BLE001
@@ -981,6 +1141,8 @@ def _finalize_execution(
     state: dict[str, Any],
     conversation: WorkflowConversation | None,
     ctx: dict[str, Any],
+    *,
+    t0_mono: float | None = None,
 ) -> None:
     outputs = state["outputs"]
     end_outputs = {
@@ -994,13 +1156,47 @@ def _finalize_execution(
         final_outputs["_answer"] = answer
     execution.outputs = final_outputs
     execution.node_states = state["node_states"]
+    rt = workflow_obs.ensure_runtime(execution)
+    prior_metrics = dict(rt.get("node_metrics") or {})
+    prior_timeline = list(rt.get("timeline") or [])
+    prior_elapsed = int(rt.get("elapsed_ms") or 0)
+    segment_ms = (
+        max(0, int((time.monotonic() - t0_mono) * 1000)) if t0_mono is not None else 0
+    )
+    elapsed = prior_elapsed + segment_ms
     execution.runtime = {
         "edge_active": state["edge_active"],
         "pending": state.get("pending") or [],
         "conversation": dict(ctx.get("conversation") or {}),
-        # 全量节点输出（end 存在时 outputs 只含 end，面板逐节点查看需此份）
         "node_outputs": dict(outputs),
+        "node_metrics": prior_metrics,
+        "timeline": prior_timeline,
+        "elapsed_ms": elapsed,
+        "cancel_requested": bool(rt.get("cancel_requested")),
     }
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if execution.started_at is None:
+        execution.started_at = now
+    # waiting 不算终态 finished；succeeded/failed/canceled 落 finished
+    if execution.state in ("succeeded", "failed", "canceled"):
+        execution.finished_at = now
+        execution.duration_ms = elapsed
+        workflow_obs.append_timeline(
+            execution,
+            {
+                "type": "execution_end",
+                "status": execution.state,
+                "duration_ms": elapsed,
+                "error": execution.error or "",
+            },
+        )
+    elif execution.state == "waiting":
+        execution.duration_ms = elapsed
+    if not execution.failed_node_id and execution.state == "failed":
+        for nid, st in (execution.node_states or {}).items():
+            if st in ("failed", "timeout"):
+                execution.failed_node_id = nid
+                break
     if conversation is not None:
         conversation.variables = dict(ctx.get("conversation") or {})
 
@@ -1011,6 +1207,10 @@ async def execute_workflow(
     cap: Capability,
     input_data: dict[str, Any],
     conversation: WorkflowConversation | None = None,
+    *,
+    parent_execution_id: str = "",
+    on_progress: ProgressSink | None = None,
+    run_mode: str = "sync",
 ) -> WorkflowExecution:
     """执行工作流（含嵌套调用的递归/深度防护）。"""
     stack = _WF_STACK.get()
@@ -1023,15 +1223,58 @@ async def execute_workflow(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"工作流嵌套层级过深（>{_MAX_WORKFLOW_DEPTH}）",
         )
-    # 所有入口（runtime / 定时 / webhook / 嵌套）统一做工作流本身准入；
-    # 工作流沿用 open/admin_only/作者语义，不套用能力的 runtime 准入。
-    # 节点能力在 _execute_node 内逐个校验。
     await require_workflow_run(user, cap, db)
     token = _WF_STACK.set(stack + (cap.name,))
     try:
-        return await _execute_workflow_body(db, user, cap, input_data, conversation)
+        return await _execute_workflow_body(
+            db,
+            user,
+            cap,
+            input_data,
+            conversation,
+            parent_execution_id=parent_execution_id,
+            on_progress=on_progress,
+            run_mode=run_mode,
+        )
     finally:
         _WF_STACK.reset(token)
+
+
+async def _record_usage_end(
+    db: AsyncSession,
+    user: User,
+    cap: Capability,
+    execution: WorkflowExecution,
+    *,
+    run_mode: str,
+) -> None:
+    if cap.status not in ("published", "deprecated", "reviewing"):
+        return
+    status_map = {
+        "succeeded": "ok",
+        "failed": "error",
+        "canceled": "canceled",
+        "waiting": "waiting",
+    }
+    try:
+        await record_usage(
+            db,
+            user,
+            cap,
+            "workflow_execute",
+            {
+                "execution_id": execution.id,
+                "phase": "end",
+                "run_mode": run_mode,
+                "failed_node_id": execution.failed_node_id or "",
+            },
+            result_status=status_map.get(execution.state, execution.state or "error"),
+            duration_ms=int(execution.duration_ms or 0),
+            conversation_id=execution.conversation_id or "",
+            bump_count=False,
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def _execute_workflow_body(
@@ -1040,6 +1283,10 @@ async def _execute_workflow_body(
     cap: Capability,
     input_data: dict[str, Any],
     conversation: WorkflowConversation | None = None,
+    *,
+    parent_execution_id: str = "",
+    on_progress: ProgressSink | None = None,
+    run_mode: str = "sync",
 ) -> WorkflowExecution:
     definition = load_workflow_definition(cap)
     validate_definition(definition)
@@ -1055,68 +1302,116 @@ async def _execute_workflow_body(
             db, conversation, int(conv_cfg.get("history_turns") or 10) * 2
         )
         conv_vars = dict(conversation.variables or {})
-    ctx = _build_ctx(
-        input_data,
-        history,
-        conv_vars,
-        conversation.id if conversation is not None else "",
-    )
+
     state: dict[str, Any] = {
         "outputs": {},
         "node_states": {nid: "pending" for nid in nodes},
         "edge_active": [True] * len(edges),
         "pending": [],
     }
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     execution = WorkflowExecution(
         workflow_id=cap.id,
         state="running",
         input_data=input_data,
         node_states=state["node_states"],
         conversation_id=conversation.id if conversation is not None else "",
+        parent_execution_id=(parent_execution_id or "")[:36],
+        started_at=now,
         created_by=user.id,
+        runtime={"node_metrics": {}, "timeline": [], "elapsed_ms": 0},
     )
     db.add(execution)
     await db.flush()
+    workflow_cancel.register(execution.id)
+    t0 = time.monotonic()
+    ctx = _build_ctx(
+        input_data,
+        history,
+        conv_vars,
+        conversation.id if conversation is not None else "",
+        execution_id=execution.id,
+    )
+    workflow_obs.append_timeline(
+        execution, {"type": "execution_start", "status": "running"}
+    )
     if cap.status in ("published", "deprecated", "reviewing"):
-        await record_usage(db, user, cap, "workflow_execute", {"input": input_data})
+        await record_usage(
+            db,
+            user,
+            cap,
+            "workflow_execute",
+            {
+                "input": input_data,
+                "execution_id": execution.id,
+                "phase": "start",
+                "run_mode": run_mode,
+            },
+            conversation_id=execution.conversation_id or "",
+        )
     await db.commit()
-
-    # 开始节点必填/默认值校验（编辑器试运行 / 运行应用 / 定时触发 统一口径）：
-    # 缺值且无默认值的必填项 → 执行直接失败并记录明确错误，不静默跳过。
-    start_node = next(
-        (n for n in nodes.values() if _canon_type(n.get("type")) == "start"), None
+    await workflow_obs.emit(
+        on_progress,
+        {"type": "execution_start", "execution_id": execution.id, "run_mode": run_mode},
     )
-    if start_node is not None:
-        for f in normalize_start_fields((start_node.get("params") or {}).get("fields")):
-            key = f["key"]
-            cur = input_data.get(key) if isinstance(input_data, dict) else None
-            if cur in (None, "") and f.get("default") not in (None, ""):
-                input_data[key] = f["default"]
-                cur = input_data[key]
-            if cur in (None, "") and f.get("required"):
-                execution.state = "failed"
-                execution.error = f"缺少必填输入：{f.get('label') or key}"
-                await db.commit()
-                await db.refresh(execution)
-                return execution
 
-    await _run_schedule(
-        db,
-        user,
-        nodes,
-        edges,
-        incoming,
-        outgoing,
-        ctx,
-        state,
-        execution,
-        overall_timeout=int(definition.get("timeout_seconds") or 0),
-        on_error=definition.get("on_error", "fail"),
-    )
-    _finalize_execution(execution, nodes, state, conversation, ctx)
-    await db.commit()
-    await db.refresh(execution)
-    return execution
+    try:
+        start_node = next(
+            (n for n in nodes.values() if _canon_type(n.get("type")) == "start"), None
+        )
+        if start_node is not None:
+            for f in normalize_start_fields((start_node.get("params") or {}).get("fields")):
+                key = f["key"]
+                cur = input_data.get(key) if isinstance(input_data, dict) else None
+                if cur in (None, "") and f.get("default") not in (None, ""):
+                    input_data[key] = f["default"]
+                    cur = input_data[key]
+                if cur in (None, "") and f.get("required"):
+                    execution.state = "failed"
+                    execution.error = f"缺少必填输入：{f.get('label') or key}"
+                    _finalize_execution(
+                        execution, nodes, state, conversation, ctx, t0_mono=t0
+                    )
+                    await _record_usage_end(db, user, cap, execution, run_mode=run_mode)
+                    await db.commit()
+                    await db.refresh(execution)
+                    await workflow_obs.emit(
+                        on_progress,
+                        {"type": "error", "error": execution.error, "execution_id": execution.id},
+                    )
+                    return execution
+
+        await _run_schedule(
+            db,
+            user,
+            nodes,
+            edges,
+            incoming,
+            outgoing,
+            ctx,
+            state,
+            execution,
+            overall_timeout=int(definition.get("timeout_seconds") or 0),
+            on_error=definition.get("on_error", "fail"),
+            on_progress=on_progress,
+            t0_mono=t0,
+        )
+        _finalize_execution(execution, nodes, state, conversation, ctx, t0_mono=t0)
+        await _record_usage_end(db, user, cap, execution, run_mode=run_mode)
+        await db.commit()
+        await db.refresh(execution)
+        await workflow_obs.emit(
+            on_progress,
+            {
+                "type": "done" if execution.state != "failed" else "error",
+                "execution_id": execution.id,
+                "state": execution.state,
+                "error": execution.error or "",
+            },
+        )
+        return execution
+    finally:
+        workflow_cancel.unregister(execution.id)
 
 
 async def resume_workflow(
@@ -1174,7 +1469,13 @@ async def resume_workflow(
     conv_vars = dict(
         rt.get("conversation") or (conversation.variables if conversation else {}) or {}
     )
-    ctx = _build_ctx(input_data, history, conv_vars, execution.conversation_id or "")
+    ctx = _build_ctx(
+        input_data,
+        history,
+        conv_vars,
+        execution.conversation_id or "",
+        execution_id=execution.id,
+    )
     for nid, out in outputs.items():
         ctx[nid] = out
 
@@ -1186,22 +1487,28 @@ async def resume_workflow(
     }
     execution.state = "running"
     execution.error = ""
+    workflow_cancel.register(execution.id)
+    t0 = time.monotonic()
     await db.commit()
 
-    await _run_schedule(
-        db,
-        user,
-        nodes,
-        edges,
-        incoming,
-        outgoing,
-        ctx,
-        state,
-        execution,
-        overall_timeout=0,
-        on_error=definition.get("on_error", "fail"),
-    )
-    _finalize_execution(execution, nodes, state, conversation, ctx)
-    await db.commit()
-    await db.refresh(execution)
-    return execution
+    try:
+        await _run_schedule(
+            db,
+            user,
+            nodes,
+            edges,
+            incoming,
+            outgoing,
+            ctx,
+            state,
+            execution,
+            overall_timeout=0,
+            on_error=definition.get("on_error", "fail"),
+            t0_mono=t0,
+        )
+        _finalize_execution(execution, nodes, state, conversation, ctx, t0_mono=t0)
+        await db.commit()
+        await db.refresh(execution)
+        return execution
+    finally:
+        workflow_cancel.unregister(execution.id)

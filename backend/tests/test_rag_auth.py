@@ -192,7 +192,7 @@ async def test_call_rag_search_posts_with_user_token(monkeypatch):
 async def test_knowledge_retrieval_node_uses_rag_auth(monkeypatch):
     from app.services.workflows import _knowledge_retrieval
 
-    async def _fake(user, *, query, top_k=5):
+    async def _fake(user, *, query, top_k=5, conversation_id="", execution_id=""):
         assert user is not None and user.id == "u9"
         assert query == "q1"
         assert top_k == 2

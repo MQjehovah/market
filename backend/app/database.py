@@ -183,6 +183,21 @@ async def _auto_migrate(conn) -> None:
                 sync_conn.exec_driver_sql(
                     "ALTER TABLE workflow_executions ADD COLUMN runtime JSON DEFAULT '{}'"
                 )
+            for col, ddl in (
+                ("started_at", "ALTER TABLE workflow_executions ADD COLUMN started_at DATETIME"),
+                ("finished_at", "ALTER TABLE workflow_executions ADD COLUMN finished_at DATETIME"),
+                ("duration_ms", "ALTER TABLE workflow_executions ADD COLUMN duration_ms INTEGER DEFAULT 0"),
+                ("failed_node_id", "ALTER TABLE workflow_executions ADD COLUMN failed_node_id VARCHAR(128) DEFAULT ''"),
+                ("parent_execution_id", "ALTER TABLE workflow_executions ADD COLUMN parent_execution_id VARCHAR(36) DEFAULT ''"),
+            ):
+                if col not in wf_cols:
+                    sync_conn.exec_driver_sql(ddl)
+        if "obo_calls" in tables:
+            obo_cols = {c["name"] for c in inspector.get_columns("obo_calls")}
+            if "execution_id" not in obo_cols:
+                sync_conn.exec_driver_sql(
+                    "ALTER TABLE obo_calls ADD COLUMN execution_id VARCHAR(36) DEFAULT ''"
+                )
         if "users" in tables:
             user_cols = {c["name"] for c in inspector.get_columns("users")}
             if "department" not in user_cols:

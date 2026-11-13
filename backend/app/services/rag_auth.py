@@ -183,6 +183,8 @@ async def _audit_rag_search(
     force_retry: bool = False,
     token_source: str = "",
     error: str = "",
+    conversation_id: str = "",
+    execution_id: str = "",
 ) -> None:
     from app.services import obo_audit
 
@@ -201,6 +203,8 @@ async def _audit_rag_search(
         hit_count=hit_count,
         force_retry=force_retry,
         error=error,
+        conversation_id=conversation_id,
+        execution_id=execution_id,
     )
 
 
@@ -209,12 +213,18 @@ async def call_rag_search(
     *,
     query: str,
     top_k: int = 5,
+    conversation_id: str = "",
+    execution_id: str = "",
 ) -> dict[str, Any]:
     """以用户身份 POST RAG /api/search。未配置 URL 或无用户 token 时返回结构化提示（不抛）。"""
     import httpx
     from fastapi import HTTPException, status
 
     started = time.monotonic()
+    audit_ids = {
+        "conversation_id": conversation_id or "",
+        "execution_id": execution_id or "",
+    }
     base = rag_base_url()
     if not base:
         await _audit_rag_search(
@@ -225,6 +235,7 @@ async def call_rag_search(
             duration_ms=int((time.monotonic() - started) * 1000),
             token_source="none",
             error=RAG_NOT_CONFIGURED,
+            **audit_ids,
         )
         return {"hits": [], "query": query, "note": RAG_NOT_CONFIGURED}
 
@@ -238,6 +249,7 @@ async def call_rag_search(
             duration_ms=int((time.monotonic() - started) * 1000),
             token_source=resolved.token_source,
             error=resolved.error or USER_TOKEN_HINT,
+            **audit_ids,
         )
         return {
             "hits": [],
@@ -271,6 +283,7 @@ async def call_rag_search(
                     force_retry=True,
                     token_source=token_source,
                     error=resolved2.error or USER_TOKEN_HINT,
+                    **audit_ids,
                 )
                 return {
                     "hits": [],
@@ -295,6 +308,7 @@ async def call_rag_search(
             force_retry=force_retry,
             token_source=token_source,
             error=USER_TOKEN_HINT,
+            **audit_ids,
         )
         return {"hits": [], "query": query, "note": USER_TOKEN_HINT, "ok": False}
     if resp.status_code >= 400:
@@ -307,6 +321,7 @@ async def call_rag_search(
             force_retry=force_retry,
             token_source=token_source,
             error=f"知识库检索失败 {resp.status_code}",
+            **audit_ids,
         )
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
@@ -324,5 +339,6 @@ async def call_rag_search(
         hit_count=len(hit_list) if isinstance(hit_list, list) else 0,
         force_retry=force_retry,
         token_source=token_source,
+        **audit_ids,
     )
     return {"hits": hit_list, "query": query, "ok": True}

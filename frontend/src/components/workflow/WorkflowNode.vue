@@ -20,10 +20,19 @@ const STATUS_META = {
   running: { icon: '⟳', kind: 'run', label: '执行中' },
   waiting: { icon: '❚❚', kind: 'warn', label: '待审批' },
   skipped: { icon: '—', kind: 'idle', label: '已跳过' },
-  pending: { icon: '○', kind: 'idle', label: '等待' }
+  pending: { icon: '○', kind: 'idle', label: '等待' },
+  canceled: { icon: '■', kind: 'idle', label: '已取消' }
 }
 const status = computed(() => runState?.value?.node_states?.[props.id] || '')
 const statusMeta = computed(() => STATUS_META[status.value] || null)
+const durationLabel = computed(() => {
+  const ms = runState?.value?.node_metrics?.[props.id]?.duration_ms
+  if (ms == null || ms === '') return ''
+  const n = Number(ms)
+  if (!Number.isFinite(n) || n < 0) return ''
+  if (n < 1000) return `${n}ms`
+  return `${(n / 1000).toFixed(1)}s`
+})
 const hasOutput = computed(() => {
   const ex = runState?.value
   if (!ex) return false
@@ -141,6 +150,7 @@ const branchHandles = computed(() => {
         :class="['k-' + statusMeta.kind, { spin: status === 'running' }]"
         :title="statusMeta.label"
       >{{ statusMeta.icon }}</span>
+      <span v-if="durationLabel" class="wf-node-dur" :title="'耗时 ' + durationLabel">{{ durationLabel }}</span>
     </div>
     <div class="wf-node-body">
       <div class="wf-node-name" :class="{ placeholder: !valid }">{{ subtitle }}</div>
@@ -237,6 +247,12 @@ const branchHandles = computed(() => {
 .wf-node-st.k-warn { background: #d97706; }
 .wf-node-st.k-idle { background: var(--muted); }
 .wf-node-st.spin { animation: wfnode-spin 1s linear infinite; }
+.wf-node-dur {
+  margin-left: 4px;
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 @keyframes wfnode-spin { to { transform: rotate(360deg); } }
 .wf-node-head {
   display: flex;

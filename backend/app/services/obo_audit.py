@@ -50,6 +50,7 @@ async def record_obo_call(
     force_retry: bool = False,
     error: str = "",
     conversation_id: str = "",
+    execution_id: str = "",
 ) -> str | None:
     """写入一条 OBO 审计；成功返回 id，失败返回 None（不抛）。"""
     try:
@@ -69,6 +70,7 @@ async def record_obo_call(
             force_retry=bool(force_retry),
             error=(error or "")[:_ERROR_MAX],
             conversation_id=(conversation_id or "")[:128],
+            execution_id=(execution_id or "")[:36],
             **fields,
         )
         async with SessionLocal() as db:
@@ -86,6 +88,7 @@ async def list_obo_calls(
     subject_user_id: str | None = None,
     target: str | None = None,
     ok: bool | None = None,
+    execution_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """管理端查询：按 created_at 倒序，limit 夹紧 ≤1000。"""
     from sqlalchemy import select
@@ -98,6 +101,8 @@ async def list_obo_calls(
         stmt = stmt.where(OboCall.target == target)
     if ok is not None:
         stmt = stmt.where(OboCall.ok.is_(bool(ok)))
+    if execution_id:
+        stmt = stmt.where(OboCall.execution_id == execution_id)
     async with SessionLocal() as db:
         rows = (await db.scalars(stmt)).all()
     return [
@@ -120,6 +125,7 @@ async def list_obo_calls(
             "force_retry": r.force_retry,
             "error": r.error,
             "conversation_id": r.conversation_id,
+            "execution_id": r.execution_id,
             "created_at": r.created_at.isoformat() if r.created_at else "",
         }
         for r in rows

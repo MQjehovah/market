@@ -492,6 +492,7 @@ async def list_obo_calls(
     subject_user_id: str = "",
     target: str = "",
     ok: bool | None = None,
+    execution_id: str = "",
 ):
     """OBO 全链路审计（Market→RAG 等）：倒序，limit 夹紧 ≤1000。"""
     require_admin(user)
@@ -502,5 +503,108 @@ async def list_obo_calls(
         subject_user_id=subject_user_id or None,
         target=target or None,
         ok=ok,
+        execution_id=execution_id or None,
     )
     return {"calls": calls, "count": len(calls)}
+
+
+@router.get("/workflow-executions")
+async def admin_list_workflow_executions(
+    db: DbSession,
+    user: CurrentUser,
+    limit: int = 50,
+    state: str = "",
+    workflow_id: str = "",
+    user_id: str = "",
+):
+    """全局工作流运行列表（admin）。"""
+    require_admin(user)
+    lim = max(1, min(int(limit or 50), 200))
+    stmt = select(WorkflowExecution).order_by(WorkflowExecution.created_at.desc()).limit(lim)
+    if state:
+        stmt = stmt.where(WorkflowExecution.state == state)
+    if workflow_id:
+        stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
+    if user_id:
+        stmt = stmt.where(WorkflowExecution.created_by == user_id)
+    rows = list((await db.scalars(stmt)).all())
+    wf_ids = {r.workflow_id for r in rows}
+    names: dict[str, str] = {}
+    if wf_ids:
+        caps = list(
+            (await db.scalars(select(Capability).where(Capability.id.in_(wf_ids)))).all()
+        )
+        names = {c.id: c.name for c in caps}
+    return {
+        "count": len(rows),
+        "executions": [
+            {
+                "id": r.id,
+                "workflow_id": r.workflow_id,
+                "workflow_name": names.get(r.workflow_id, ""),
+                "state": r.state,
+                "duration_ms": int(getattr(r, "duration_ms", 0) or 0),
+                "failed_node_id": getattr(r, "failed_node_id", "") or "",
+                "parent_execution_id": getattr(r, "parent_execution_id", "") or "",
+                "error": (r.error or "")[:200],
+                "created_by": r.created_by,
+                "started_at": r.started_at.isoformat() if getattr(r, "started_at", None) else "",
+                "finished_at": r.finished_at.isoformat() if getattr(r, "finished_at", None) else "",
+                "created_at": r.created_at.isoformat() if r.created_at else "",
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/workflow-executions/summary")
+async def admin_workflow_executions_summary(db: DbSession, user: CurrentUser):
+    """近 24h 运行汇总：running / 成功失败数 / duration p50。"""
+    require_admin(user)
+    from datetime import datetime, timedelta, timezone
+
+    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=24)
+    rows = list(
+        (
+            await db.scalars(
+                select(WorkflowExecution).where(WorkflowExecution.created_at >= since)
+            )
+        ).all()
+    )
+    running = sum(1 for r in rows if r.state == "running")
+    waiting = sum(1 for r in rows if r.state == "waiting")
+    succeeded = sum(1 for r in rows if r.state == "succeeded")
+    failed = sum(1 for r in rows if r.state == "failed")
+    canceled = sum(1 for r in rows if r.state == "canceled")
+    durations = sorted(
+        int(getattr(r, "duration_ms", 0) or 0)
+        for r in rows
+        if r.state in ("succeeded", "failed", "canceled") and int(getattr(r, "duration_ms", 0) or 0) > 0
+    )
+    p50 = durations[len(durations) // 2] if durations else 0
+    return {
+        "window_hours": 24,
+        "total": len(rows),
+        "running": running,
+        "waiting": waiting,
+        "succeeded": succeeded,
+        "failed": failed,
+        "canceled": canceled,
+        "duration_p50_ms": p50,
+    }
+
+
+@router.get("/workflow-executions/{exec_id}")
+async def admin_workflow_execution_detail(exec_id: str, db: DbSession, user: CurrentUser):
+    """执行详情：metrics/timeline + 同 execution_id 的 OBO 侧链。"""
+    require_admin(user)
+    from app.routers.workflows import _to_out
+    from app.services import obo_audit
+
+    execution = await db.get(WorkflowExecution, exec_id)
+    if execution is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "执行记录不存在")
+    cap = await db.get(Capability, execution.workflow_id)
+    out = _to_out(execution, cap)
+    obo = await obo_audit.list_obo_calls(limit=50, execution_id=exec_id)
+    return {"execution": out.model_dump(mode="json"), "obo_calls": obo}

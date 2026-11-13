@@ -1000,6 +1000,21 @@ async function submitReview() {
   }
 }
 
+/** @type {import('vue').Ref<AbortController | null>} */
+const runAbort = ref(null)
+
+async function stopRun() {
+  const ex = execution.value || liveExecution.value
+  if (ex?.id) {
+    try {
+      await api.post(`/runtime/workflows/executions/${ex.id}/cancel`, {})
+    } catch {
+      /* ignore */
+    }
+  }
+  runAbort.value?.abort()
+}
+
 async function run(inputArg) {
   error.value = ''
   notice.value = ''
@@ -1022,15 +1037,66 @@ async function run(inputArg) {
   }
   running.value = true
   execution.value = null
-  liveExecution.value = null
+  liveExecution.value = {
+    state: 'running',
+    node_states: {},
+    node_metrics: {},
+    node_outputs: {},
+    outputs: {}
+  }
   outputNodeId.value = ''
-  startRunPoll()
+  const ctrl = new AbortController()
+  runAbort.value = ctrl
   try {
-    execution.value = await api.post(`/workflows/${meta.id}/test`, { input })
+    await api.streamPost(
+      `/workflows/${meta.id}/test?stream=true`,
+      { input },
+      (ev) => {
+        if (!ev || !ev.type) return
+        if (ev.type === 'execution_start' && ev.execution_id) {
+          liveExecution.value = {
+            ...(liveExecution.value || {}),
+            id: ev.execution_id,
+            state: 'running'
+          }
+        }
+        if (ev.type === 'wave' && ev.node_states) {
+          liveExecution.value = {
+            ...(liveExecution.value || {}),
+            node_states: { ...(liveExecution.value?.node_states || {}), ...ev.node_states }
+          }
+        }
+        if (ev.type === 'node_end' && ev.node_id) {
+          const ns = { ...(liveExecution.value?.node_states || {}) }
+          ns[ev.node_id] = ev.status || 'succeeded'
+          liveExecution.value = { ...(liveExecution.value || {}), node_states: ns }
+        }
+        if (ev.type === 'done' && ev.execution) {
+          execution.value = ev.execution
+          liveExecution.value = ev.execution
+        }
+        if (ev.type === 'error') {
+          error.value = ev.error || '运行失败'
+          if (ev.execution) {
+            execution.value = ev.execution
+            liveExecution.value = ev.execution
+          }
+        }
+        if (ev.type === 'canceled') {
+          notice.value = '已停止'
+          if (liveExecution.value) {
+            liveExecution.value = { ...liveExecution.value, state: 'canceled' }
+          }
+        }
+      },
+      { signal: ctrl.signal }
+    )
   } catch (e) {
-    error.value = e.message
+    if (e?.name !== 'AbortError' && !String(e?.message || '').includes('aborted')) {
+      error.value = e.message || String(e)
+    }
   } finally {
-    stopRunPoll()
+    runAbort.value = null
     running.value = false
   }
 }
@@ -1166,9 +1232,9 @@ function stateLabel(state) {
           class="btn btn-sm"
           :class="{ 'btn-success': !(canEdit && meta.id && isOpenDraft(meta.status)) }"
           :disabled="running"
-          @click="startRun"
+          @click="running ? stopRun() : startRun()"
         >
-          {{ running ? '运行中…' : '▶ 试运行' }}
+          {{ running ? '■ 停止' : '▶ 试运行' }}
         </button>
         <span v-if="!canEdit" class="muted" style="font-size: 12px; white-space: nowrap; align-self: center">
           {{ canStartNewVersion ? '已发布版本 · 只读' : '只读查看' }}

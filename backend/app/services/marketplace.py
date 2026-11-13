@@ -53,15 +53,17 @@ async def record_usage(
     duration_ms: int = 0,
     conversation_id: str = "",
     source: str = "platform",
+    bump_count: bool = True,
 ) -> None:
     if cap.status not in ("published", "deprecated", "reviewing"):
         raise HTTPException(status.HTTP_409_CONFLICT, f"能力 {cap.name} 当前状态不可使用")
-    # 原子递增，避免并发读改写
-    await db.execute(
-        update(Capability)
-        .where(Capability.id == cap.id)
-        .values(usage_count=Capability.usage_count + 1)
-    )
+    # 原子递增，避免并发读改写；终态补记（phase=end）可关 bump 防双计
+    if bump_count:
+        await db.execute(
+            update(Capability)
+            .where(Capability.id == cap.id)
+            .values(usage_count=Capability.usage_count + 1)
+        )
     db.add(
         UsageEvent(
             user_id=user.id,
