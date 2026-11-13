@@ -2,11 +2,11 @@
 
 用于所有"由服务端发起的出网请求"（MCP 上游连接、registry 导入、fetch 等）：
 - 仅允许 http/https；
-- **开启**（`MCP_EGRESS_ENFORCE=1`）后：默认拒绝解析到私有/回环/链路本地/保留/
+- **开启**后：默认拒绝解析到私有/回环/链路本地/保留/
   组播/CGNAT(100.64.0.0/10) 的地址（放行公网）；
 - `MCP_EGRESS_ALLOW_HOSTS`（逗号分隔）内的主机视为**可信**（可内网），开启后直接放行；
 - **白名单专用模式** `MCP_EGRESS_ALLOWLIST_ONLY=1`：只放行白名单主机（连公网也需列入）；
-- **灰度**：默认不强制（保持既有行为）。
+- **开关**：`MCP_EGRESS_ENFORCE=1/0` 显式覆盖；未配置时 **生产默认开启**、开发默认关闭。
 
 校验"解析后的 IP"以缓解 DNS 重绑定（TOCTOU 仍有窗口，配合出网代理更佳）。
 """
@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 from fastapi import HTTPException, status
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
 
@@ -31,8 +32,19 @@ def egress_allow_hosts() -> set[str]:
 
 
 def egress_enforced() -> bool:
-    """是否启用出网校验（仅 MCP_EGRESS_ENFORCE 决定；白名单本身不触发强制）。"""
-    return os.getenv("MCP_EGRESS_ENFORCE", "").strip().lower() in _TRUE
+    """是否启用出网校验。
+
+    - 显式 `MCP_EGRESS_ENFORCE=1/0` 优先；
+    - 未配置时：生产（APP_ENV=production/prod）默认 True，开发默认 False。
+    """
+    raw = os.getenv("MCP_EGRESS_ENFORCE", "").strip().lower()
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    from app.core.env_guard import is_production
+
+    return is_production()
 
 
 def egress_allowlist_only() -> bool:
@@ -109,7 +121,7 @@ def assert_egress_allowed(
 
 
 def enforce_egress(url: str, *, resolver=None) -> None:
-    """按灰度开关强制校验：未启用则原样放行。"""
+    """按开关强制校验：未启用则原样放行。"""
     if not url:
         return
     if not egress_enforced():

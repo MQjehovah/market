@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     # 数据库
     database_url: str = "sqlite+aiosqlite:///./data/marketplace.db"
 
+    # Redis（可选）：配置后网关限流/熔断跨 worker 共享；空则进程内回退
+    redis_url: str = ""
+
     # 能力包存储
     artifact_storage: str = "local"  # local | minio
     artifact_dir: str = "./data/artifacts"
@@ -47,7 +50,7 @@ class Settings(BaseSettings):
     # /stream 单请求（JSON-RPC）转发超时秒数；<=0 关闭，/sse 长连接不受此限
     mcp_gateway_request_timeout: float = 60.0
 
-    # 用户业务密钥托管：Fernet 密钥；留空则由 JWT_SECRET 派生（生产建议单独配置）
+    # 用户业务密钥托管：Fernet 密钥；开发留空可由 JWT_SECRET 派生；生产必须单独配置
     secret_vault_key: str = ""
 
     # 种子数据
@@ -131,12 +134,17 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    from app.core.env_guard import is_production
+
     settings = Settings()
     # 启动即校验:生产环境缺失或仍为弱值则抛错,开发环境告警放行。
     require_secret("JWT_SECRET", settings.jwt_secret)
     require_secret("SEED_ADMIN_PASSWORD", settings.seed_admin_password)
     require_secret("SEED_PUBLISHER_PASSWORD", settings.seed_publisher_password)
     require_secret("SEED_USER_PASSWORD", settings.seed_user_password)
+    # 生产禁止用 JWT_SECRET 派生保险箱密钥（密钥轮换/职责分离）
+    if is_production():
+        require_secret("SECRET_VAULT_KEY", settings.secret_vault_key)
     # 确保数据目录存在
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.artifact_path.mkdir(parents=True, exist_ok=True)

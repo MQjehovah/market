@@ -299,7 +299,9 @@ async def discover(db: DbSession, user: RuntimeUser):
 
 @router.get("/health")
 async def health():
-    return {"status": "ok", "service": "marketplace-core"}
+    from app.services.metrics import collect_health
+
+    return await collect_health()
 
 
 def _task_envelope(

@@ -148,6 +148,15 @@ async def review(cap_id: str, data: ReviewRequest, db: DbSession, user: CurrentU
     if cap is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
     cap = await review_capability(db, cap, user, data.action, data.comment)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.review",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"action": data.action, "name": cap.name, "version": cap.version},
+    )
     return to_capability_out(cap)
 
 
@@ -158,6 +167,15 @@ async def deprecate(cap_id: str, db: DbSession, user: CurrentUser):
     if cap is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
     cap = await change_status(db, cap, "deprecated")
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.deprecate",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"name": cap.name, "version": cap.version},
+    )
     return to_capability_out(cap)
 
 
@@ -168,6 +186,15 @@ async def archive(cap_id: str, db: DbSession, user: CurrentUser):
     if cap is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
     cap = await change_status(db, cap, "archived")
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.archive",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"name": cap.name, "version": cap.version},
+    )
     return to_capability_out(cap)
 
 
@@ -182,6 +209,15 @@ async def hard_delete_capability(cap_id: str, db: DbSession, user: CurrentUser):
 
     name, version = cap.name, cap.version
     await delete_capability(db, cap)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.delete",
+        target_type="capability",
+        target_id=cap_id,
+        detail={"name": name, "version": version},
+    )
     return MessageOut(message=f"已删除 {name} v{version}")
 
 
@@ -195,6 +231,15 @@ async def verify(cap_id: str, db: DbSession, user: CurrentUser, payload: dict = 
     cap.verified = bool(payload.get("verified", True))
     await db.commit()
     await db.refresh(cap)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.verify",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"verified": cap.verified, "name": cap.name},
+    )
     return to_capability_out(cap)
 
 
@@ -222,6 +267,15 @@ async def registry_import(db: DbSession, user: CurrentUser, payload: dict = Body
             status.HTTP_422_UNPROCESSABLE_ENTITY, "缺少 server(标准 server.json)"
         )
     cap = await import_server(db, server, user)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="registry.import",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"name": cap.name, "version": cap.version},
+    )
     return to_capability_out(cap)
 
 
@@ -295,6 +349,20 @@ async def update_user(user_id: str, data: UserAdminUpdate, db: DbSession, user: 
         target.password_hash = hash_password(data.password)
     await db.commit()
     await db.refresh(target)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="user.update",
+        target_type="user",
+        target_id=target.id,
+        detail={
+            "username": target.username,
+            "role": target.role,
+            "is_active": target.is_active,
+            "password_changed": bool(data.password),
+        },
+    )
     return UserOut.model_validate(target)
 
 
@@ -325,10 +393,20 @@ async def delete_user(user_id: str, db: DbSession, user: CurrentUser):
     await db.execute(delete(WorkflowConversation).where(WorkflowConversation.created_by == user_id))
     await db.execute(delete(Review).where(Review.reviewer_id == user_id))
     await db.execute(delete(UserSecret).where(UserSecret.user_id == user_id))
+    uname = target.username
     await db.delete(target)
     await db.commit()
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="user.delete",
+        target_type="user",
+        target_id=user_id,
+        detail={"username": uname, "transferred_capabilities": len(authored)},
+    )
     return MessageOut(
-        message=f"用户 {target.username} 已删除，其 {len(authored)} 个能力已转移给当前管理员"
+        message=f"用户 {uname} 已删除，其 {len(authored)} 个能力已转移给当前管理员"
     )
 
 
@@ -362,6 +440,15 @@ async def create_user(data: UserAdminCreate, db: DbSession, user: CurrentUser):
         await ensure_default_on_joins(db, new_user)
     except Exception:  # noqa: BLE001
         pass
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="user.create",
+        target_type="user",
+        target_id=new_user.id,
+        detail={"username": new_user.username, "role": new_user.role},
+    )
     return UserOut.model_validate(new_user)
 
 
@@ -422,6 +509,15 @@ async def admin_create_service_token(
         expires_days=data.expires_days,
         user_id=data.user_id,
     )
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="service_token.create",
+        target_type="service_token",
+        target_id=row.id,
+        detail={"name": row.name, "scopes": list(row.scopes or []), "user_id": row.user_id},
+    )
     svc = await db.get(User, row.user_id)
     return ServiceTokenCreated(
         id=row.id,
@@ -443,6 +539,15 @@ async def admin_create_service_token(
 async def admin_revoke_service_token(token_id: str, db: DbSession, user: CurrentUser):
     require_admin(user)
     row = await revoke_service_token(db, token_id)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="service_token.revoke",
+        target_type="service_token",
+        target_id=row.id,
+        detail={"name": row.name},
+    )
     svc = await db.get(User, row.user_id)
     return ServiceTokenOut(
         id=row.id,
@@ -482,7 +587,37 @@ async def put_runtime_settings(data: RuntimeSettingsUpdate, user: CurrentUser):
     """更新运行时配置；agent_max_iterations 传 null 则恢复默认。"""
     require_admin(user)
     runtime_settings.save({"agent_max_iterations": data.agent_max_iterations})
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="runtime_settings.update",
+        target_type="runtime_settings",
+        target_id="agent_max_iterations",
+        detail={"agent_max_iterations": data.agent_max_iterations},
+    )
     return _runtime_settings_out()
+
+
+@router.get("/audit-logs")
+async def list_admin_audit_logs(
+    user: CurrentUser,
+    limit: int = 100,
+    action: str = "",
+    actor_user_id: str = "",
+    target_type: str = "",
+):
+    """管理操作审计列表（倒序，limit ≤1000）。"""
+    require_admin(user)
+    from app.services import admin_audit
+
+    items = await admin_audit.list_admin_audits(
+        limit=limit,
+        action=action or None,
+        actor_user_id=actor_user_id or None,
+        target_type=target_type or None,
+    )
+    return {"items": items, "count": len(items)}
 
 
 @router.get("/obo-calls")

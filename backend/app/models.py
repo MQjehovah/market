@@ -491,6 +491,24 @@ class CapabilityCollaborator(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
+class AdminAuditLog(Base):
+    """管理写操作审计：审核/用户/令牌/网关等；不存密文/token。"""
+
+    __tablename__ = "admin_audit_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    actor_user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    actor_username: Mapped[str] = mapped_column(String(100), default="")
+    action: Mapped[str] = mapped_column(String(64), default="", index=True)
+    # 如 capability.review / user.update / service_token.create / mcp_gateway.create
+    target_type: Mapped[str] = mapped_column(String(64), default="", index=True)
+    target_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    detail: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), index=True
+    )
+
+
 class OboCall(Base):
     """OBO 全链路审计：Market→RAG（及同类下游）按用户身份代调记录。
 

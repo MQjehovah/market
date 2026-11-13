@@ -25,3 +25,7 @@ requests>=2.31.0
 rich>=13.0.0
 pytest>=8.0
 pytest-asyncio>=0.23
+# 可选：跨 worker 限流/熔断；未装则进程内回退
+redis>=5.0
+# 可选：/metrics Prometheus 导出；未装则返回说明文本
+prometheus-client>=0.20

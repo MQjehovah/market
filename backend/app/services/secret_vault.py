@@ -19,6 +19,8 @@ _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
 def _fernet() -> Fernet:
+    from app.core.env_guard import is_production
+
     settings = get_settings()
     raw = (settings.secret_vault_key or "").strip()
     if raw:
@@ -27,6 +29,10 @@ def _fernet() -> Fernet:
         except (ValueError, TypeError, Exception):
             digest = hashlib.sha256(raw.encode("utf-8")).digest()
             return Fernet(base64.urlsafe_b64encode(digest))
+    if is_production():
+        raise RuntimeError(
+            "生产环境必须配置 SECRET_VAULT_KEY，禁止回退 JWT_SECRET 派生保险箱密钥"
+        )
     digest = hashlib.sha256(settings.jwt_secret.encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
 
