@@ -52,6 +52,22 @@ class Settings(BaseSettings):
 
     # 用户业务密钥托管：Fernet 密钥；开发留空可由 JWT_SECRET 派生；生产必须单独配置
     secret_vault_key: str = ""
+    # 轮换：旧密钥（仍可解密历史密文）；新写入一律用 secret_vault_key
+    secret_vault_key_previous: str = ""
+
+    # 数据保留（天）；<=0 表示不自动清理该表
+    retention_usage_days: int = 90
+    retention_obo_days: int = 90
+    retention_gateway_calls_days: int = 60
+    retention_admin_audit_days: int = 180
+    retention_workflow_exec_days: int = 90
+    retention_soft_delete_purge_days: int = 30
+
+    # 配额（0=不限制）：用户 QPS / 用户并发 / 部门并发 / 试用日额度
+    quota_user_qps: int = 0
+    quota_user_concurrent: int = 0
+    quota_dept_concurrent: int = 0
+    quota_trial_daily: int = 0
 
     # 种子数据
     seed_admin_username: str = "admin"

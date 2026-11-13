@@ -20,8 +20,9 @@ logger = logging.getLogger("market.mcp_gateway.admin")
 
 
 def _require_admin(user) -> None:
-    if user.role != "admin":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅管理员可管理 MCP 网关")
+    from app.permissions import require_permission
+
+    require_permission(user, "admin.gateway")
 
 
 async def _validate_capability_binding(

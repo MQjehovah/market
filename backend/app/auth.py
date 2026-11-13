@@ -90,7 +90,7 @@ async def get_current_user(
     if not user_id:
         raise credentials_exc
     user = await db.get(User, user_id)
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or getattr(user, "deleted_at", None) is not None:
         raise credentials_exc
     set_request_auth(token, "jwt")
     return user
@@ -109,7 +109,7 @@ async def resolve_user_by_bearer(db: AsyncSession, token: str) -> tuple[User, st
         if not user_id:
             return None
         user = await db.get(User, user_id)
-        if user is None or not user.is_active:
+        if user is None or not user.is_active or getattr(user, "deleted_at", None) is not None:
             return None
         return user, "jwt"
     svc_user = await _resolve_service_token_user(db, token)

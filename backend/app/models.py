@@ -17,13 +17,30 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy.ext.mutable import MutableDict, MutableList
+from sqlalchemy.ext.mutable import MutableDict, MutableList  # noqa: F401 — MutableList used by Role/lists
 
 from app.database import Base
 
 
 def _uuid() -> str:
     return str(uuid.uuid4())
+
+
+class Role(Base):
+    """可扩展角色：内置 admin/user + 自定义；permissions 为权限键列表。"""
+
+    __tablename__ = "roles"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(64), default="")
+    description: Mapped[str] = mapped_column(String(255), default="")
+    permissions: Mapped[list] = mapped_column(MutableList.as_mutable(JSON), default=list)
+    builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
 
 
 class User(Base):
@@ -36,11 +53,12 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(64), default="")
     work_id: Mapped[str] = mapped_column(String(64), default="", index=True)
     phone: Mapped[str] = mapped_column(String(32), default="")
-    role: Mapped[str] = mapped_column(String(16), default="user")  # admin | user
+    role: Mapped[str] = mapped_column(String(64), default="user")  # admin | user | 自定义
     organization: Mapped[str] = mapped_column(String(100), default="")  # 历史字段, 已并入 department
     team: Mapped[str] = mapped_column(String(100), default="")
     department: Mapped[str] = mapped_column(String(100), default="")  # 部门(唯一来源)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     # 企业登录时换到的个人网关密钥（Fernet 密文）。试用按这把密钥计费。
     router_key_ciphertext: Mapped[str] = mapped_column(Text, default="")
     # 企业登录托管的 SSO id_token / refresh_token（Fernet），供工作流知识检索 OBO 换 gateway。
@@ -110,6 +128,7 @@ class Capability(Base):
     usage_count: Mapped[int] = mapped_column(Integer, default=0)
     rating_sum: Mapped[float] = mapped_column(Float, default=0.0)
     rating_count: Mapped[int] = mapped_column(Integer, default=0)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -296,6 +315,7 @@ class WorkflowExecution(Base):
     failed_node_id: Mapped[str] = mapped_column(String(128), default="")
     parent_execution_id: Mapped[str] = mapped_column(String(36), default="", index=True)
     created_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -430,6 +450,8 @@ class UserSecret(Base):
     scope: Mapped[str] = mapped_column(String(255), default="", index=True)
     ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
     label: Mapped[str] = mapped_column(String(128), default="")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

@@ -94,9 +94,13 @@ async def instantiate(
 
 @router.post("/tools/{name}/invoke", response_model=RuntimeResult)
 async def invoke(name: str, data: RuntimeInvokeRequest, db: DbSession, user: RuntimeUser):
+    from app.services.quota import acquire_concurrency, check_user_qps
+
+    check_user_qps(user.id)
     cap = await resolve_capability(db, user, name)
     await require_runtime_access(user, cap, db)
-    result = await invoke_tool(db, user, cap, data.params)
+    with acquire_concurrency(user_id=user.id, department=user.department or ""):
+        result = await invoke_tool(db, user, cap, data.params)
     await db.commit()
     await db.refresh(cap)
     message = (
@@ -375,9 +379,12 @@ async def run_agent_task(
     stream=true 时校验通过后才开 SSE，边跑边推思考/工具/正文。
     """
     from app.services.agent_runner import run_agent
+    from app.services.quota import acquire_concurrency, check_trial_daily, check_user_qps
     from app.services.router_key import personal_gateway_credentials, trial_unavailable_detail
 
     # 鉴权 / 能力解析 / 密钥门禁先全部做完，再决定 JSON 或 SSE（避免半开连接）
+    check_user_qps(user.id)
+    check_trial_daily(user.id)
     cap = await _resolve_runnable_agent(db, user, name)
     credentials = personal_gateway_credentials(user)
     if credentials is None:
@@ -386,7 +393,8 @@ async def run_agent_task(
     task_id = str(uuid.uuid4())
 
     if not stream:
-        result = await run_agent(db, user, cap, data.task, credentials=credentials)
+        with acquire_concurrency(user_id=user.id, department=user.department or ""):
+            result = await run_agent(db, user, cap, data.task, credentials=credentials)
         await db.refresh(cap)
         dumped = _task_envelope(
             task_id=task_id,

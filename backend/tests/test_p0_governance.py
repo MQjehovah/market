@@ -61,7 +61,11 @@ def test_secret_vault_blocks_jwt_fallback_in_production(monkeypatch):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setattr(
         "app.services.secret_vault.get_settings",
-        lambda: type("S", (), {"secret_vault_key": "", "jwt_secret": "x" * 40})(),
+        lambda: type(
+            "S",
+            (),
+            {"secret_vault_key": "", "secret_vault_key_previous": "", "jwt_secret": "x" * 40},
+        )(),
     )
     with pytest.raises(RuntimeError, match="SECRET_VAULT_KEY"):
         secret_vault.encrypt_value("x")
@@ -72,7 +76,11 @@ def test_secret_vault_accepts_explicit_key(monkeypatch):
     key = Fernet.generate_key().decode()
     monkeypatch.setattr(
         "app.services.secret_vault.get_settings",
-        lambda: type("S", (), {"secret_vault_key": key, "jwt_secret": "unused"})(),
+        lambda: type(
+            "S",
+            (),
+            {"secret_vault_key": key, "secret_vault_key_previous": "", "jwt_secret": "unused"},
+        )(),
     )
     cipher = secret_vault.encrypt_value("hello")
     assert secret_vault.decrypt_value(cipher) == "hello"

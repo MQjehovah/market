@@ -44,19 +44,20 @@ CapabilityType = Literal[
 ]
 VISIBILITY_LEVELS = ("private", "team", "internal", "public")
 STATUS_LEVELS = ("draft", "reviewing", "published", "deprecated", "archived", "rejected", "returned")
-ROLES = ("admin", "user")
+ROLES = ("admin", "user")  # 内置；自定义角色存 roles 表，写入时校验
 
 
 def _normalize_role(value: Any) -> Any:
     """历史 ``publisher`` 角色并入 ``user``（发布者角色已取消，所有登录用户均可发布）。"""
     if value is None:
         return value
-    if str(value).strip().lower() == "publisher":
+    text = str(value).strip()
+    if text.lower() == "publisher":
         return "user"
-    return value
+    return text
 
 
-AdminRole = Annotated[Literal["admin", "user"], BeforeValidator(_normalize_role)]
+AdminRole = Annotated[str, BeforeValidator(_normalize_role)]
 
 
 class UserLogin(BaseModel):
@@ -89,7 +90,7 @@ class UserAdminCreate(BaseModel):
     phone: str = Field(default="", max_length=32)
     team: str = Field(default="", max_length=100)
     department: str = Field(default="", max_length=100)
-    role: AdminRole = "user"
+    role: AdminRole = Field(default="user", max_length=64)
 
 
 class UserAdminUpdate(BaseModel):
@@ -101,8 +102,31 @@ class UserAdminUpdate(BaseModel):
     phone: str | None = Field(default=None, max_length=32)
     team: str | None = Field(default=None, max_length=100)
     department: str | None = Field(default=None, max_length=100)
-    role: AdminRole | None = None
+    role: AdminRole | None = Field(default=None, max_length=64)
     is_active: bool | None = None
+
+
+class RoleOut(BaseModel):
+    name: str
+    label: str = ""
+    description: str = ""
+    permissions: list[str] = Field(default_factory=list)
+    builtin: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class RoleCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z][\w.\-]{0,63}$")
+    label: str = Field(default="", max_length=64)
+    description: str = Field(default="", max_length=255)
+    permissions: list[str] = Field(default_factory=list)
+
+
+class RoleUpdate(BaseModel):
+    label: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=255)
+    permissions: list[str] | None = None
 
 
 class ChangePasswordRequest(BaseModel):

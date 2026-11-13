@@ -1,9 +1,9 @@
-"""README 4.4 权限矩阵：
+"""README 4.4 权限矩阵 + 可扩展角色权限键。
 
 操作                  Admin   User
 浏览能力               ✓        ✓
 搜索能力               ✓        ✓
-使用能力（调用/执行）  ✓        ✗    （外部调用需管理员授权，见 runtime_access_roles）
+使用能力（调用/执行）  ✓        ✗    （可由 capability.invoke / runtime_access_roles）
 发布能力               ✓        ✓
 审核能力               ✓        ✗
 下架能力               ✓        ✗
@@ -21,29 +21,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.models import Capability, User, UserCapability
 from app.services.access import access_deny_reason, capability_access_ok
+from app.services.roles import role_has_permission
 from app.services.visibility import is_capability_visible
 
-# 统一 RBAC: 角色 → 权限键(与 agent/market 共享同一词汇)。``*`` 为通配。
-# - capability.publish: 发布/编辑能力(所有登录用户均可)
-# - capability.invoke:  执行能力(默认 Admin; 可由 runtime_access_roles 追加角色)
-# - admin.*:            管理面(沿用 role=admin)
+# 兼容旧导入：静态回退表（真实判定走 roles.get_cached_permissions）
 ROLE_PERMISSIONS: dict[str, set[str]] = {
     "admin": {"*"},
     "user": {"capability.publish"},
 }
-
-
-def role_has_permission(role: str, perm: str, *, granted_roles: set[str] | None = None) -> bool:
-    """角色是否拥有权限键 ``perm``。
-
-    ``granted_roles`` 为额外被授予该权限的角色集合(如配置 ``runtime_access_roles``
-    视为被授予 ``capability.invoke``), 用于把历史配置统一收敛到权限判定。
-    """
-    perms = ROLE_PERMISSIONS.get(role or "", set())
-    if "*" in perms or perm in perms:
-        return True
-    return bool(granted_roles) and role in granted_roles
-
 
 
 def require_role(*roles: str) -> Callable:
@@ -73,23 +58,43 @@ def can_view(capability: Capability, user: User | None) -> bool:
 
 def can_use(capability: Capability, user: User | None) -> bool:
     """已发布或弃用期内才可使用（与 runtime 门禁一致；审核中不可当正式消费）。"""
+    if getattr(capability, "deleted_at", None) is not None:
+        return False
     if capability.status not in ("published", "deprecated"):
         return False
     return can_view(capability, user)
 
 
+def has_permission(user: User, perm: str) -> bool:
+    return role_has_permission(user.role, perm)
+
+
+def require_permission(user: User, perm: str) -> None:
+    """路由内联权限校验；``*`` 通配拥有者（admin）恒过。"""
+    if not role_has_permission(user.role, perm):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"需要权限: {perm}")
+
+
 def require_admin(user: User) -> None:
-    """路由内联管理员校验（比装饰器更易用于依赖注入风格）。统一走 RBAC 权限判定。"""
+    """需要通配管理员（角色含 ``*``）。细粒度请用 require_permission。"""
     if not role_has_permission(user.role, "*"):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "需要管理员权限")
 
 
-def _enforce_scope(user: User, cap: Capability, runtime_roles: set[str]) -> None:
-    """SCOPE_ENFORCE 开启时按 scope 收窄（默认关闭，灰度迁移用）。
+def require_any_permission(user: User, *perms: str) -> None:
+    if role_has_permission(user.role, "*"):
+        return
+    for p in perms:
+        if role_has_permission(user.role, p):
+            return
+    raise HTTPException(
+        status.HTTP_403_FORBIDDEN,
+        f"需要权限之一: {', '.join(perms)}",
+    )
 
-    调用点均已在现有准入之后，故只对**写/高危类** scope 做提升要求（只读不额外要求），
-    避免误伤已订阅用户的只读使用。
-    """
+
+def _enforce_scope(user: User, cap: Capability, runtime_roles: set[str]) -> None:
+    """SCOPE_ENFORCE 开启时按 scope 收窄（默认关闭，灰度迁移用）。"""
     from app.services.scopes import elevated_missing_scopes, scope_enforced
 
     if not scope_enforced():
@@ -103,13 +108,9 @@ def _enforce_scope(user: User, cap: Capability, runtime_roles: set[str]) -> None
 
 
 async def require_runtime_access(user: User, cap: Capability, db: AsyncSession) -> None:
-    """执行类接口的授权门禁。
-
-    满足任一条件即可调用：
-    1. 角色拥有 ``capability.invoke`` 权限（默认 Admin;含 runtime_access_roles 追加角色）；
-    2. 能力作者本人（自己创建的能力）；
-    3. 已把该能力加入「我的能力」且通过统一访问谓词（部门/角色/用户白名单）。
-    """
+    """执行类接口的授权门禁。"""
+    if getattr(cap, "deleted_at", None) is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
     roles = {
         r.strip()
         for r in get_settings().runtime_access_roles.split(",")
@@ -124,8 +125,6 @@ async def require_runtime_access(user: User, cap: Capability, db: AsyncSession) 
             status.HTTP_403_FORBIDDEN,
             "该能力仅限管理员调用（access_policy=admin_only）",
         )
-    # 订阅跟随能力名跨版本：重发布产生新行后，旧订阅行仍应放行；
-    # 权限谓词（部门/角色/白名单）仍按当前解析到的行判定。
     joined = await db.scalar(
         select(UserCapability.id).where(
             and_(
@@ -149,14 +148,10 @@ async def require_runtime_access(user: User, cap: Capability, db: AsyncSession) 
 
 
 async def require_workflow_run(user: User, cap: Capability, db: AsyncSession) -> None:
-    """工作流"作为应用"运行的准入（面向内部员工，比严格 runtime 准入更宽松）。
-
-    满足任一即可：
-    1. 已发布/弃用 + 可见 + 统一访问谓词通过（``open`` 默认即任意登录员工可用）；
-    2. 角色拥有 ``capability.invoke``（默认 Admin，含 runtime_access_roles 追加）；
-    3. 能力作者本人（草稿/试运行场景）。
-    """
-    if user.role == "admin" or cap.author_id == user.id:
+    """工作流"作为应用"运行的准入。"""
+    if getattr(cap, "deleted_at", None) is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
+    if role_has_permission(user.role, "*") or cap.author_id == user.id:
         return
     if not is_capability_visible(cap, user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")

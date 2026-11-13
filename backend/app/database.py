@@ -41,6 +41,10 @@ async def init_db() -> None:
     await run_user_column_migrations()
     await run_user_secret_scope_migrations()
     await run_capability_name_ref_migrations()
+    async with SessionLocal() as session:
+        from app.services.roles import seed_builtin_roles
+
+        await seed_builtin_roles(session)
 
 
 async def _auto_migrate(conn) -> None:
@@ -216,6 +220,10 @@ async def _auto_migrate(conn) -> None:
                 sync_conn.exec_driver_sql(
                     "ALTER TABLE users ADD COLUMN sso_refresh_ciphertext TEXT DEFAULT ''"
                 )
+            if "deleted_at" not in user_cols:
+                sync_conn.exec_driver_sql(
+                    "ALTER TABLE users ADD COLUMN deleted_at DATETIME"
+                )
             # 发布者角色已取消：历史 publisher 统一并入 user
             sync_conn.exec_driver_sql("UPDATE users SET role = 'user' WHERE role = 'publisher'")
             # 组织并入部门：部门为空时用历史 organization 回填
@@ -224,6 +232,28 @@ async def _auto_migrate(conn) -> None:
                 "WHERE (department IS NULL OR department = '') "
                 "AND organization IS NOT NULL AND organization != ''"
             )
+        if "capabilities" in tables:
+            cap_cols = {c["name"] for c in inspector.get_columns("capabilities")}
+            if "deleted_at" not in cap_cols:
+                sync_conn.exec_driver_sql(
+                    "ALTER TABLE capabilities ADD COLUMN deleted_at DATETIME"
+                )
+        if "workflow_executions" in tables:
+            wf_cols2 = {c["name"] for c in inspector.get_columns("workflow_executions")}
+            if "deleted_at" not in wf_cols2:
+                sync_conn.exec_driver_sql(
+                    "ALTER TABLE workflow_executions ADD COLUMN deleted_at DATETIME"
+                )
+        if "user_secrets" in tables:
+            sec_cols = {c["name"] for c in inspector.get_columns("user_secrets")}
+            if "expires_at" not in sec_cols:
+                sync_conn.exec_driver_sql(
+                    "ALTER TABLE user_secrets ADD COLUMN expires_at DATETIME"
+                )
+            if "rotated_at" not in sec_cols:
+                sync_conn.exec_driver_sql(
+                    "ALTER TABLE user_secrets ADD COLUMN rotated_at DATETIME"
+                )
 
     await conn.run_sync(_do)
 

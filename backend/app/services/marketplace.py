@@ -23,7 +23,7 @@ async def resolve_capability(
     version = version or ref_ver
     stmt = select(Capability).options(
         selectinload(Capability.artifacts), joinedload(Capability.author)
-    ).where(Capability.name == name)
+    ).where(Capability.name == name, Capability.deleted_at.is_(None))
     if version:
         stmt = stmt.where(Capability.version == version)
     caps = (await db.scalars(stmt)).all()
