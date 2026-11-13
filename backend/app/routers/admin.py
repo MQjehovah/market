@@ -483,3 +483,24 @@ async def put_runtime_settings(data: RuntimeSettingsUpdate, user: CurrentUser):
     require_admin(user)
     runtime_settings.save({"agent_max_iterations": data.agent_max_iterations})
     return _runtime_settings_out()
+
+
+@router.get("/obo-calls")
+async def list_obo_calls(
+    user: CurrentUser,
+    limit: int = 100,
+    subject_user_id: str = "",
+    target: str = "",
+    ok: bool | None = None,
+):
+    """OBO 全链路审计（Market→RAG 等）：倒序，limit 夹紧 ≤1000。"""
+    require_admin(user)
+    from app.services import obo_audit
+
+    calls = await obo_audit.list_obo_calls(
+        limit=limit,
+        subject_user_id=subject_user_id or None,
+        target=target or None,
+        ok=ok,
+    )
+    return {"calls": calls, "count": len(calls)}

@@ -483,3 +483,38 @@ class CapabilityCollaborator(Base):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True, nullable=False)
     added_by: Mapped[str] = mapped_column(String(36), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class OboCall(Base):
+    """OBO 全链路审计：Market→RAG（及同类下游）按用户身份代调记录。
+
+    不存 token / 密文；仅记录 subject、鉴权来源、受众、目标、成败与耗时，供排障与合规。
+    """
+
+    __tablename__ = "obo_calls"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    source: Mapped[str] = mapped_column(String(32), default="market", index=True)
+    # market | agent（本表由 market 写入时恒为 market）
+    subject_user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    subject_username: Mapped[str] = mapped_column(String(100), default="")
+    subject_work_id: Mapped[str] = mapped_column(String(64), default="")
+    auth_kind: Mapped[str] = mapped_column(String(16), default="")
+    # sso | jwt | service | none
+    token_source: Mapped[str] = mapped_column(String(32), default="")
+    # request_exchange | hosted_id | none | service_rejected
+    audience: Mapped[str] = mapped_column(String(64), default="")
+    target: Mapped[str] = mapped_column(String(128), default="", index=True)
+    # 如 rag:/api/search
+    method: Mapped[str] = mapped_column(String(16), default="POST")
+    query_preview: Mapped[str] = mapped_column(String(200), default="")
+    ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    status_code: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    hit_count: Mapped[int] = mapped_column(Integer, default=0)
+    force_retry: Mapped[bool] = mapped_column(Boolean, default=False)
+    error: Mapped[str] = mapped_column(Text, default="")
+    conversation_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), index=True
+    )

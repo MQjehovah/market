@@ -40,14 +40,23 @@ def _clear_request_auth():
     set_request_auth(None, None)
 
 
+@pytest.fixture(autouse=True)
+def _noop_obo_audit(monkeypatch):
+    async def _noop(**_kw):
+        return "audit-id"
+
+    monkeypatch.setattr("app.services.obo_audit.record_obo_call", _noop)
+
+
 def test_resolve_rejects_service_identity(monkeypatch):
     user = SimpleNamespace(id="svc", role="admin")
     monkeypatch.setattr(
         "app.services.capability_secrets.is_service_identity", lambda _u: True
     )
-    token, err = rag_auth.resolve_rag_user_token(user)
-    assert token is None
-    assert "服务身份" in (err or "")
+    res = rag_auth.resolve_rag_user_token(user)
+    assert res.token is None
+    assert "服务身份" in (res.error or "")
+    assert res.token_source == "service_rejected"
 
 
 def test_resolve_exchanges_sso_bearer(monkeypatch):
@@ -68,9 +77,10 @@ def test_resolve_exchanges_sso_bearer(monkeypatch):
         return "gateway-token"
 
     monkeypatch.setattr(sso_auth, "exchange_token", _exchange)
-    token, err = rag_auth.resolve_rag_user_token(user)
-    assert err is None
-    assert token == "gateway-token"
+    res = rag_auth.resolve_rag_user_token(user)
+    assert res.error is None
+    assert res.token == "gateway-token"
+    assert res.token_source == "request_exchange"
 
 
 def test_resolve_uses_hosted_id_token(monkeypatch):
@@ -92,9 +102,10 @@ def test_resolve_uses_hosted_id_token(monkeypatch):
         return "gateway-from-id"
 
     monkeypatch.setattr(sso_auth, "exchange_token", _exchange)
-    token, err = rag_auth.resolve_rag_user_token(user)
-    assert err is None
-    assert token == "gateway-from-id"
+    res = rag_auth.resolve_rag_user_token(user)
+    assert res.error is None
+    assert res.token == "gateway-from-id"
+    assert res.token_source == "hosted_id"
 
 
 def test_resolve_fail_closed_without_tokens(monkeypatch):
@@ -107,17 +118,27 @@ def test_resolve_fail_closed_without_tokens(monkeypatch):
         "app.services.capability_secrets.is_service_identity", lambda _u: False
     )
     set_request_auth("local-jwt", "jwt")
-    token, err = rag_auth.resolve_rag_user_token(user)
-    assert token is None
-    assert err == rag_auth.USER_TOKEN_HINT
+    res = rag_auth.resolve_rag_user_token(user)
+    assert res.token is None
+    assert res.error == rag_auth.USER_TOKEN_HINT
+    assert res.token_source == "none"
 
 
 @pytest.mark.asyncio
 async def test_call_rag_search_not_configured(monkeypatch):
     monkeypatch.delenv("MARKET_RAG_URL", raising=False)
+    audited = {}
+
+    async def _audit(**kw):
+        audited.update(kw)
+        return "x"
+
+    monkeypatch.setattr("app.services.obo_audit.record_obo_call", _audit)
     out = await rag_auth.call_rag_search(None, query="q")
     assert out["hits"] == []
     assert "未配置知识库" in out["note"]
+    assert audited.get("ok") is False
+    assert audited.get("target") == "rag:/api/search"
 
 
 @pytest.mark.asyncio
@@ -126,8 +147,15 @@ async def test_call_rag_search_posts_with_user_token(monkeypatch):
     monkeypatch.setattr(
         rag_auth,
         "resolve_rag_user_token",
-        lambda _u, force=False: ("gw-tok", None),
+        lambda _u, force=False: rag_auth.RagTokenResult("gw-tok", None, "request_exchange"),
     )
+    audited = {}
+
+    async def _audit(**kw):
+        audited.update(kw)
+        return "x"
+
+    monkeypatch.setattr("app.services.obo_audit.record_obo_call", _audit)
 
     class _Resp:
         status_code = 200
@@ -148,13 +176,16 @@ async def test_call_rag_search_posts_with_user_token(monkeypatch):
         async def post(self, url, json=None, headers=None):
             assert url == "http://rag.test/api/search"
             assert headers["Authorization"] == "Bearer gw-tok"
-            assert json == {"query": "hello", "top_k": 3}
+            assert json == {"query": "hello", "top_k": 3, "mode": "fast"}
             return _Resp()
 
     monkeypatch.setattr("httpx.AsyncClient", _Client)
     out = await rag_auth.call_rag_search(SimpleNamespace(id="u"), query="hello", top_k=3)
     assert out["ok"] is True
     assert out["hits"][0]["title"] == "a"
+    assert audited.get("ok") is True
+    assert audited.get("hit_count") == 1
+    assert audited.get("token_source") == "request_exchange"
 
 
 @pytest.mark.asyncio
@@ -189,6 +220,6 @@ def test_shared_market_rag_token_ignored(monkeypatch):
         "app.services.capability_secrets.is_service_identity", lambda _u: False
     )
     set_request_auth(None, None)
-    token, err = rag_auth.resolve_rag_user_token(user)
-    assert token is None
-    assert err == rag_auth.USER_TOKEN_HINT
+    res = rag_auth.resolve_rag_user_token(user)
+    assert res.token is None
+    assert res.error == rag_auth.USER_TOKEN_HINT

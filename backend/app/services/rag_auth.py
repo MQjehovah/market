@@ -2,6 +2,7 @@
 
 优先用当前请求的 SSO Bearer 做 RFC 8693 交换到 ``MARKET_RAG_AUDIENCE``（默认 gateway）；
 否则用登录时托管的 id_token/refresh_token 交换。不再使用共享 ``MARKET_RAG_TOKEN``。
+每次 ``call_rag_search`` 落 OBO 审计（不含 token）。
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from app.core import sso_auth
@@ -21,6 +23,16 @@ logger = logging.getLogger("market.rag_auth")
 USER_TOKEN_HINT = "请先用企业统一登录完成身份授权后再检索知识库。"
 RAG_NOT_CONFIGURED = "未配置知识库（设置 MARKET_RAG_URL 后可检索）"
 _REFRESH_MARGIN_SECONDS = 120.0
+
+
+@dataclass(frozen=True)
+class RagTokenResult:
+    """resolve_rag_user_token 结果；token_source 供 OBO 审计。"""
+
+    token: str | None
+    error: str | None
+    token_source: str = "none"
+    # request_exchange | hosted_id | none | service_rejected
 
 
 def rag_base_url() -> str:
@@ -101,49 +113,95 @@ def _hosted_id_token(user: User, *, force: bool = False) -> str:
     return ""
 
 
-def resolve_rag_user_token(user: User | None, *, force: bool = False) -> tuple[str | None, str | None]:
+def resolve_rag_user_token(user: User | None, *, force: bool = False) -> RagTokenResult:
     """解析调用 RAG 的用户 Bearer。
 
-    返回 ``(token, error)``：成功 token 非空且 error 为 None；失败 error 为提示文案。
+    返回 ``RagTokenResult``：成功 token 非空且 error 为 None；失败 error 为提示文案。
     """
     if user is None:
-        return None, USER_TOKEN_HINT
+        return RagTokenResult(None, USER_TOKEN_HINT, "none")
     from app.services.capability_secrets import is_service_identity
 
     if is_service_identity(user):
-        return None, "服务身份不能使用个人知识库可见性检索，请改用用户登录。"
+        return RagTokenResult(
+            None,
+            "服务身份不能使用个人知识库可见性检索，请改用用户登录。",
+            "service_rejected",
+        )
 
     bearer = get_request_bearer()
     kind = get_request_auth_kind()
     # 当前请求已是 SSO（agent OBO / 直接 SSO）：直接拿来换 gateway
     if bearer and kind == "sso" and not force:
         try:
-            return _exchange(bearer, as_id_token=False), None
+            return RagTokenResult(
+                _exchange(bearer, as_id_token=False), None, "request_exchange"
+            )
         except sso_auth.SsoAuthError:
             try:
-                return _exchange(bearer, as_id_token=True), None
+                return RagTokenResult(
+                    _exchange(bearer, as_id_token=True), None, "request_exchange"
+                )
             except sso_auth.SsoAuthError as exc:
                 logger.info("请求 Bearer 换 RAG 令牌失败: %s", exc)
         # 交换失败再试托管路径（浏览器会话偶发混用）
 
     if bearer and kind == "sso" and force:
         try:
-            return _exchange(bearer, as_id_token=False), None
+            return RagTokenResult(
+                _exchange(bearer, as_id_token=False), None, "request_exchange"
+            )
         except sso_auth.SsoAuthError:
             try:
-                return _exchange(bearer, as_id_token=True), None
+                return RagTokenResult(
+                    _exchange(bearer, as_id_token=True), None, "request_exchange"
+                )
             except sso_auth.SsoAuthError as exc:
                 logger.info("强换请求 Bearer→RAG 失败: %s", exc)
 
     subject = _hosted_id_token(user, force=force)
     if subject:
         try:
-            return _exchange(subject, as_id_token=True), None
+            return RagTokenResult(
+                _exchange(subject, as_id_token=True), None, "hosted_id"
+            )
         except sso_auth.SsoAuthError as exc:
             logger.info("托管 SSO 换 RAG 令牌失败: %s", exc)
-            return None, USER_TOKEN_HINT
+            return RagTokenResult(None, USER_TOKEN_HINT, "none")
 
-    return None, USER_TOKEN_HINT
+    return RagTokenResult(None, USER_TOKEN_HINT, "none")
+
+
+async def _audit_rag_search(
+    user: User | None,
+    *,
+    query: str,
+    ok: bool,
+    status_code: int,
+    duration_ms: int,
+    hit_count: int = 0,
+    force_retry: bool = False,
+    token_source: str = "",
+    error: str = "",
+) -> None:
+    from app.services import obo_audit
+
+    await obo_audit.record_obo_call(
+        user=user,
+        source="market",
+        auth_kind=get_request_auth_kind() or "",
+        token_source=token_source,
+        audience=rag_audience(),
+        target="rag:/api/search",
+        method="POST",
+        query=query,
+        ok=ok,
+        status_code=status_code,
+        duration_ms=duration_ms,
+        hit_count=hit_count,
+        force_retry=force_retry,
+        error=error,
+    )
 
 
 async def call_rag_search(
@@ -156,40 +214,115 @@ async def call_rag_search(
     import httpx
     from fastapi import HTTPException, status
 
+    started = time.monotonic()
     base = rag_base_url()
     if not base:
+        await _audit_rag_search(
+            user,
+            query=query,
+            ok=False,
+            status_code=0,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            token_source="none",
+            error=RAG_NOT_CONFIGURED,
+        )
         return {"hits": [], "query": query, "note": RAG_NOT_CONFIGURED}
 
-    token, err = resolve_rag_user_token(user)
-    if err or not token:
-        return {"hits": [], "query": query, "note": err or USER_TOKEN_HINT, "ok": False}
+    resolved = resolve_rag_user_token(user)
+    if resolved.error or not resolved.token:
+        await _audit_rag_search(
+            user,
+            query=query,
+            ok=False,
+            status_code=0,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            token_source=resolved.token_source,
+            error=resolved.error or USER_TOKEN_HINT,
+        )
+        return {
+            "hits": [],
+            "query": query,
+            "note": resolved.error or USER_TOKEN_HINT,
+            "ok": False,
+        }
 
     headers = {
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {resolved.token}",
         "Content-Type": "application/json",
     }
     # mode=fast：跳 rewrite/实体/图扩展，与 agent knowledge_search 对齐降延迟
     payload = {"query": query, "top_k": top_k, "mode": "fast"}
+    force_retry = False
+    token_source = resolved.token_source
 
     async with httpx.AsyncClient(timeout=60) as client:
         resp = await client.post(f"{base}/api/search", json=payload, headers=headers)
         if resp.status_code == 401:
-            token2, err2 = resolve_rag_user_token(user, force=True)
-            if err2 or not token2:
-                return {"hits": [], "query": query, "note": err2 or USER_TOKEN_HINT, "ok": False}
+            force_retry = True
+            resolved2 = resolve_rag_user_token(user, force=True)
+            token_source = resolved2.token_source or token_source
+            if resolved2.error or not resolved2.token:
+                await _audit_rag_search(
+                    user,
+                    query=query,
+                    ok=False,
+                    status_code=401,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    force_retry=True,
+                    token_source=token_source,
+                    error=resolved2.error or USER_TOKEN_HINT,
+                )
+                return {
+                    "hits": [],
+                    "query": query,
+                    "note": resolved2.error or USER_TOKEN_HINT,
+                    "ok": False,
+                }
             resp = await client.post(
                 f"{base}/api/search",
                 json=payload,
-                headers={**headers, "Authorization": f"Bearer {token2}"},
+                headers={**headers, "Authorization": f"Bearer {resolved2.token}"},
             )
 
+    duration_ms = int((time.monotonic() - started) * 1000)
     if resp.status_code == 401:
+        await _audit_rag_search(
+            user,
+            query=query,
+            ok=False,
+            status_code=401,
+            duration_ms=duration_ms,
+            force_retry=force_retry,
+            token_source=token_source,
+            error=USER_TOKEN_HINT,
+        )
         return {"hits": [], "query": query, "note": USER_TOKEN_HINT, "ok": False}
     if resp.status_code >= 400:
+        await _audit_rag_search(
+            user,
+            query=query,
+            ok=False,
+            status_code=resp.status_code,
+            duration_ms=duration_ms,
+            force_retry=force_retry,
+            token_source=token_source,
+            error=f"知识库检索失败 {resp.status_code}",
+        )
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
             f"知识库检索失败 {resp.status_code}: {resp.text[:300]}",
         )
     data = resp.json()
     hits = data.get("results") if isinstance(data, dict) else data
-    return {"hits": hits or [], "query": query, "ok": True}
+    hit_list = hits or []
+    await _audit_rag_search(
+        user,
+        query=query,
+        ok=True,
+        status_code=resp.status_code,
+        duration_ms=duration_ms,
+        hit_count=len(hit_list) if isinstance(hit_list, list) else 0,
+        force_retry=force_retry,
+        token_source=token_source,
+    )
+    return {"hits": hit_list, "query": query, "ok": True}
