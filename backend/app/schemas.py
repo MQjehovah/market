@@ -478,6 +478,8 @@ class CapabilitySecretsOut(BaseModel):
 
     items: list[CapabilitySecretItemOut] = Field(default_factory=list)
     declared_env: list[str] = Field(default_factory=list)
+    required_env: list[str] = Field(default_factory=list)
+    optional_env: list[str] = Field(default_factory=list)
 
 
 class ServiceTokenCreate(BaseModel):

@@ -194,7 +194,7 @@ function applyReviewChecks() {
 
 const platformSecretsReady = computed(() => {
   if (!isMcp.value || !(isOwner.value || isAdmin.value) || !platformLoaded.value) return null
-  const required = platformSecretRows.value.filter((row) => row.secret)
+  const required = platformSecretRows.value.filter((row) => row.secret && !row.optional)
   if (!required.length) return true
   return required.every((row) => row.row)
 })
@@ -652,6 +652,11 @@ const mcpEnvRows = computed(() => {
       ? mcpSchema.value.required_env.map((k) => String(k))
       : []
   )
+  const optional = new Set(
+    Array.isArray(mcpSchema.value?.optional_env)
+      ? mcpSchema.value.optional_env.map((k) => String(k))
+      : []
+  )
   const keys = Object.keys(env).length
     ? Object.keys(env)
     : [...required]
@@ -667,7 +672,7 @@ const mcpEnvRows = computed(() => {
   return keys.map((k) => ({
     key: k,
     hint: publicEnvHint(k, env[k]),
-    required: required.has(k) || methodKeys.has(k)
+    required: !optional.has(k) && (required.has(k) || methodKeys.has(k))
   }))
 })
 
@@ -760,7 +765,7 @@ async function clearCapEnv(row) {
 }
 
 /** 平台密钥（能力级、全用户共用）：市场网关/在线试用/agent 平台轨注入，仅作者或管理员可维护 */
-const platformSecrets = ref({ items: [], declared_env: [] })
+const platformSecrets = ref({ items: [], declared_env: [], required_env: [], optional_env: [] })
 const platformLoaded = ref(false)
 const platformDraft = ref({})
 const platformSaving = ref(false)
@@ -770,11 +775,15 @@ const platformError = ref('')
 
 const platformSecretRows = computed(() => {
   const configured = new Map((platformSecrets.value.items || []).map((i) => [i.key_name, i]))
+  const required = new Set((platformSecrets.value.required_env || []).map((k) => String(k)))
+  const optional = new Set((platformSecrets.value.optional_env || []).map((k) => String(k)))
   const keys = [...(platformSecrets.value.declared_env || [])]
   for (const key of configured.keys()) keys.push(key)
   return [...new Set(keys.map((k) => String(k).trim()).filter(Boolean))].map((key) => ({
     key,
     secret: isSecretKey(key),
+    required: required.has(key),
+    optional: optional.has(key),
     row: configured.get(key) || null
   }))
 })
@@ -783,16 +792,16 @@ async function loadPlatformSecrets() {
   platformLoaded.value = false
   const c = cap.value
   if (!c || !(isOwner.value || isAdmin.value) || c.type !== 'mcp') {
-    platformSecrets.value = { items: [], declared_env: [] }
+    platformSecrets.value = { items: [], declared_env: [], required_env: [], optional_env: [] }
     platformLoaded.value = true
     return
   }
   try {
     platformSecrets.value =
       (await api.get(`/capabilities/${c.id}/platform-secrets`)) ||
-      { items: [], declared_env: [] }
+      { items: [], declared_env: [], required_env: [], optional_env: [] }
   } catch {
-    platformSecrets.value = { items: [], declared_env: [] }
+    platformSecrets.value = { items: [], declared_env: [], required_env: [], optional_env: [] }
   } finally {
     platformLoaded.value = true
   }
@@ -814,7 +823,7 @@ async function savePlatformSecrets() {
   platformNotice.value = ''
   try {
     const res = await api.put(`/capabilities/${capId}/platform-secrets`, { secrets: payload })
-    platformSecrets.value = res || { items: [], declared_env: [] }
+    platformSecrets.value = res || { items: [], declared_env: [], required_env: [], optional_env: [] }
     platformDraft.value = {}
     platformNotice.value = `平台密钥已保存（${Object.keys(payload).length} 项），全用户生效；更新后需重建连接`
   } catch (e) {

@@ -54,6 +54,8 @@ from app.services.capability_secrets import (
     declared_env_keys,
     delete_capability_secret,
     list_capability_secrets,
+    optional_env_keys,
+    required_env_keys,
     upsert_capability_secrets_bulk,
 )
 from app.services.capabilities import get_visible_capabilities, parse_semver, record_rating
@@ -907,6 +909,8 @@ async def _platform_secrets_out(db: DbSession, cap: Capability) -> CapabilitySec
             for row in rows
         ],
         declared_env=declared_env_keys(cap),
+        required_env=required_env_keys(cap),
+        optional_env=optional_env_keys(cap),
     )
 
 

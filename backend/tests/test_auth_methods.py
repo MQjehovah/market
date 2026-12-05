@@ -2,7 +2,12 @@
 
 from types import SimpleNamespace
 
-from app.services.capability_secrets import auth_methods, select_method_env
+from app.services.capability_secrets import (
+    auth_methods,
+    optional_env_keys,
+    required_env_keys,
+    select_method_env,
+)
 
 
 def _cap():
@@ -70,3 +75,28 @@ def test_derive_token_method_from_env_keys():
     assert fields["DINGTALK_APP_KEY"] == "App Key"
     assert fields["DINGTALK_APP_SECRET"] == "App Secret"
     assert fields["DINGTALK_AGENT_ID"] == "Agent ID"
+
+
+def test_optional_env_is_not_required_for_completeness():
+    cap = SimpleNamespace(
+        config_ui={},
+        input_schema={
+            "required_env": ["SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD"],
+            "optional_env": ["IMAP_HOST", "IMAP_PORT"],
+            "env": {
+                "SMTP_HOST": "${SMTP_HOST}",
+                "SMTP_USERNAME": "${SMTP_USERNAME}",
+                "SMTP_PASSWORD": "${SMTP_PASSWORD}",
+                "IMAP_HOST": "${IMAP_HOST}",
+                "IMAP_PORT": "${IMAP_PORT}",
+            },
+        },
+    )
+    assert required_env_keys(cap) == ["SMTP_HOST", "SMTP_PASSWORD", "SMTP_USERNAME"]
+    assert optional_env_keys(cap) == ["IMAP_HOST", "IMAP_PORT"]
+
+    env, missing = select_method_env(
+        cap, {"SMTP_HOST": "smtp", "SMTP_USERNAME": "u", "SMTP_PASSWORD": "p"}
+    )
+    assert missing == []
+    assert env == {"SMTP_HOST": "smtp", "SMTP_USERNAME": "u", "SMTP_PASSWORD": "p"}

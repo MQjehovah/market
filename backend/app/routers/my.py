@@ -490,11 +490,11 @@ async def secrets_status(
     """
     required = [k.strip() for k in keys.split(",") if k.strip()]
     if not required and capability_id:
-        from app.services.capability_secrets import declared_env_keys
+        from app.services.capability_secrets import required_env_keys
 
         cap = await db.get(Capability, capability_id)
         if cap is not None:
-            required = declared_env_keys(cap)
+            required = required_env_keys(cap)
     status = await secret_status(
         db, user.id, required_keys=required, capability_id=capability_id or None
     )

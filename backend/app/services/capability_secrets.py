@@ -134,18 +134,46 @@ async def resolve_capability_env(db: AsyncSession, name: str) -> dict[str, str]:
     return {row.key_name: decrypt_value(row.ciphertext) for row in rows}
 
 
+def optional_env_keys(cap) -> list[str]:
+    """能力声明的可选配置项（有值则注入，缺失不阻塞）。"""
+    keys: list[str] = []
+    schema = getattr(cap, "input_schema", None) or {}
+    ui = getattr(cap, "config_ui", None) or {}
+    for source in (schema, ui):
+        if not isinstance(source, dict):
+            continue
+        optional = source.get("optional_env")
+        if isinstance(optional, list):
+            keys.extend(str(k) for k in optional if str(k).strip())
+    return sorted(dict.fromkeys(keys))
+
+
+def required_env_keys(cap) -> list[str]:
+    """能力声明的必填配置项；可选键永远不参与完整性校验。"""
+    schema = getattr(cap, "input_schema", None) or {}
+    required = schema.get("required_env") if isinstance(schema, dict) else None
+    env = schema.get("env") if isinstance(schema, dict) else None
+    if isinstance(required, list):
+        keys = [str(k) for k in required if str(k).strip()]
+    elif isinstance(env, dict):
+        # 老包没有 required_env：保持旧行为，env 键都视为必填。
+        keys = [str(k) for k in env if str(k).strip()]
+    else:
+        keys = []
+    optional = set(optional_env_keys(cap))
+    return sorted(k for k in dict.fromkeys(keys) if k not in optional)
+
+
 def declared_env_keys(cap) -> list[str]:
-    """能力声明的环境变量名（固定配置项）：input_schema 的 required_env/env，回退包内 connection.json env。
+    """能力声明的全部环境变量名（必填 + 可选）：用于读取/注入，不用于完整性校验。
 
     与 dashboard 投影（services/dashboard_consume.py）的口径保持一致，便于前端提示。
     binding=user/user&service 时，个人凭据键即本清单（配置项固定，平台/个人只是值来源不同）。
     """
     schema = getattr(cap, "input_schema", None) or {}
-    keys: list[str] = []
+    keys: list[str] = required_env_keys(cap)
+    keys.extend(optional_env_keys(cap))
     if isinstance(schema, dict):
-        required = schema.get("required_env")
-        if isinstance(required, list):
-            keys.extend(str(k) for k in required if str(k).strip())
         hint = schema.get("env")
         if isinstance(hint, dict):
             keys.extend(str(k) for k in hint if str(k).strip())
@@ -327,18 +355,27 @@ def _auth_method_keys(cap) -> list[str]:
 
 
 def select_method_env(cap, env: dict[str, str]) -> tuple[dict[str, str], list[str]]:
-    """从已存值里选一种完整的认证方式；任一种完整即可，不要求全部字段。"""
+    """从已存值里选一种完整的认证方式；可选字段缺失不算缺失。"""
     methods = auth_methods(cap)
     if not methods:
         return env, []
+    optional = set(optional_env_keys(cap))
     first_missing: list[str] = []
     for method in methods:
         keys = _method_env_keys(method)
         if not keys:
             continue
-        missing = [k for k in keys if not str(env.get(k) or "").strip()]
+        missing = [
+            k
+            for k in keys
+            if k not in optional and not str(env.get(k) or "").strip()
+        ]
         if not missing:
-            return {k: env[k] for k in keys}, []
+            selected = {k: env[k] for k in keys if str(env.get(k) or "").strip()}
+            for key in optional:
+                if str(env.get(key) or "").strip():
+                    selected[key] = env[key]
+            return selected, []
         if not first_missing:
             first_missing = missing
     return {}, first_missing
@@ -389,7 +426,8 @@ async def resolve_user_bound_env(
     selected, missing = select_method_env(cap, env)
     if auth_methods(cap):
         return selected, missing
-    return env, [k for k in keys if k not in env]
+    required = required_env_keys(cap)
+    return env, [k for k in required if k not in env]
 
 
 def _platform_env_for(
@@ -404,7 +442,8 @@ def _platform_env_for(
             env[key] = value
     if cap is not None and auth_methods(cap):
         return select_method_env(cap, env)
-    return env, [key for key in keys if key not in env]
+    required = required_env_keys(cap) if cap is not None else keys
+    return env, [key for key in required if key not in env]
 
 
 async def resolve_user_bound_env_for(
@@ -433,7 +472,7 @@ async def resolve_user_bound_env_for(
     )
     if is_service_identity(user):
         if is_user_only(cap) or getattr(user, "role", "") != "admin":
-            return {}, keys
+            return {}, required_env_keys(cap)
         return _platform_env_for(keys, platform, cap)
     env, missing = await resolve_user_bound_env(db, user.id, cap)
     if not missing:
