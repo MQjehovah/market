@@ -168,6 +168,52 @@ async def test_workflow_cycle_rejected(client, publisher_headers):
 
 
 @pytest.mark.asyncio
+async def test_workflow_submit_requires_connected_nodes(client, publisher_headers, admin_headers):
+    """两个节点没连线可以存草稿，不能提交；连上之后才能审核上架。"""
+    loose = {
+        "nodes": [
+            {"id": "s", "type": "start"},
+            {"id": "e", "type": "end"},
+        ],
+        "edges": [],
+    }
+    r = await client.post(
+        "/api/workflows",
+        headers=publisher_headers,
+        json={"name": "wf-loose", "display_name": "未连通", "version": "1.0.0", "workflow": loose},
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["validation_report"]["ok"] is False
+    assert "连好后再提交" in body["validation_report"]["errors"][0]
+    wf_id = body["id"]
+    r = await client.post(f"/api/publish/capabilities/{wf_id}/submit", headers=publisher_headers)
+    assert r.status_code == 422
+    assert "开始" in r.json()["detail"] and "结束" in r.json()["detail"]
+
+    linked = {
+        "nodes": loose["nodes"],
+        "edges": [{"from": "s", "to": "e"}],
+    }
+    r = await client.put(
+        f"/api/workflows/{wf_id}",
+        headers=publisher_headers,
+        json={"workflow": linked},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["validation_report"]["ok"] is True
+    r = await client.post(f"/api/publish/capabilities/{wf_id}/submit", headers=publisher_headers)
+    assert r.status_code == 200, r.text
+    r = await client.post(
+        f"/api/admin/capabilities/{wf_id}/review",
+        headers=admin_headers,
+        json={"action": "approve", "comment": "ok"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "published"
+
+
+@pytest.mark.asyncio
 async def test_workflow_definition_read_update_test(
     client, publisher_headers, admin_headers, user_headers
 ):

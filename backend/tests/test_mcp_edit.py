@@ -190,3 +190,61 @@ async def test_mcp_edit_requires_owner(client, publisher_headers, admin_headers,
         json={"connection": {"transport": "stdio", "command": "echo"}},
     )
     assert r.status_code == 403
+
+
+def _zip_placeholder() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "server.json",
+            json.dumps(
+                {
+                    "name": "local.placeholder-mcp",
+                    "title": "占位连接器",
+                    "version": "0.1.0",
+                    "remotes": [{"type": "streamable-http", "url": "https://example.invalid/mcp"}],
+                },
+                ensure_ascii=False,
+            ),
+        )
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_mcp_placeholder_url_blocks_submit_and_approve(client, publisher_headers, admin_headers):
+    """模板里的 example.invalid 可以保存，不能提交，也不能被勾选后上架。"""
+    r = await client.post(
+        "/api/publish/capabilities",
+        headers=publisher_headers,
+        json={
+            "name": "placeholder-mcp",
+            "description": "示例地址",
+            "type": "mcp",
+            "version": "0.1.0",
+            "category": "MCP",
+            "tags": [],
+            "visibility": "internal",
+        },
+    )
+    assert r.status_code == 201, r.text
+    cap_id = r.json()["id"]
+    pkg = _zip_placeholder()
+    r = await client.post(
+        f"/api/publish/capabilities/{cap_id}/artifact",
+        headers=publisher_headers,
+        files={"file": ("mcp.zip", pkg, "application/zip")},
+    )
+    assert r.status_code == 200, r.text
+    report = r.json()["validation_report"]
+    assert report["ok"] is True
+    assert any("example.invalid" in w for w in report["warnings"])
+    r = await client.post(f"/api/publish/capabilities/{cap_id}/submit", headers=publisher_headers)
+    assert r.status_code == 422
+    assert "example.invalid" in r.json()["detail"]
+    r = await client.post(
+        f"/api/admin/capabilities/{cap_id}/review",
+        headers=admin_headers,
+        json={"action": "approve", "comment": "ok"},
+    )
+    assert r.status_code == 422
+    assert "example.invalid" in r.json()["detail"]

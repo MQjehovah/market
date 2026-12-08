@@ -8,10 +8,18 @@
       <button class="btn" type="button" :disabled="loading" @click="load">刷新</button>
     </header>
 
+    <div v-if="isAdmin && reviewingCount" class="panel review-jump">
+      <div>
+        <strong>能力包审核在「能力管理」</strong>
+        <p class="muted small">当前有 {{ reviewingCount }} 个能力等待审核。这里只处理工作流停在人工审批节点的执行。</p>
+      </div>
+      <router-link class="btn btn-primary" to="/admin/caps">去能力管理</router-link>
+    </div>
+
     <div v-if="error" class="error mt-12">{{ error }}</div>
 
     <div v-if="loading" class="muted mt-16">加载中…</div>
-    <div v-else-if="!items.length" class="muted mt-16">暂无待审批项。</div>
+    <div v-else-if="!items.length" class="muted mt-16">工作流暂无待审批。</div>
 
     <div v-for="it in items" :key="it.execution_id + it.node_id" class="panel approval-item">
       <div class="flex-between flex-wrap">
@@ -45,11 +53,15 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
 import { api, ApiError } from '../api'
+import { adminState } from '../stores/admin'
+import { authState } from '../stores/auth'
 import { formatDate } from '../utils/format'
 
+const isAdmin = computed(() => authState.user?.role === 'admin')
+const reviewingCount = computed(() => adminState.reviewingCount)
 const items = ref([])
 const loading = ref(false)
 const error = ref('')
@@ -100,6 +112,15 @@ onMounted(load)
 .approvals-page { max-width: 860px; margin: 0 auto; padding: 24px 20px 40px; }
 .approvals-page h1 { margin: 0 0 4px; font-size: 22px; }
 .small { font-size: 12px; }
+.review-jump {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+.review-jump p { margin: 4px 0 0; }
 .approval-item { margin-top: 14px; }
 .approval-desc {
   margin: 10px 0 0;

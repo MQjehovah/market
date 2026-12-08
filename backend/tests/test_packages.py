@@ -104,6 +104,18 @@ def test_validate_mcp_server_json_standard():
     assert details["meta"]["name"] == "io.github.xzrobot/weather"
     assert details["connection"]["url"] == "https://mcp.example.com/mcp"
     assert details["connection"]["transport"] == "streamable-http"
+    assert not any("仍是示例" in w for w in details["warnings"])
+
+
+def test_validate_mcp_placeholder_url_warns_but_saves():
+    server = {
+        "name": "local.connector-demo",
+        "title": "走查连接器",
+        "version": "0.1.0",
+        "remotes": [{"type": "streamable-http", "url": "https://example.invalid/mcp"}],
+    }
+    details = validate_package("mcp", _zip_bytes({"server.json": json.dumps(server, ensure_ascii=False)}))
+    assert any("example.invalid" in w and "换成真实服务" in w for w in details["warnings"])
 
 
 def test_validate_mcp_server_json_bad_name_422():

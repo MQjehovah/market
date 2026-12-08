@@ -49,6 +49,7 @@ from app.services.workflows import (
     load_workflow_definition,
     resume_workflow,
     validate_definition,
+    workflow_validation_report,
 )
 from app.storage import get_storage
 
@@ -108,6 +109,7 @@ async def create_workflow(data: WorkflowCreate, db: DbSession, user: CurrentUser
         author_id=user.id,
         organization=user.department,
         readme_md=extract_readme_text(pkg),
+        validation_report=workflow_validation_report(data.workflow),
     )
     db.add(cap)
     await db.flush()
@@ -208,6 +210,7 @@ async def update_workflow(cap_id: str, data: WorkflowUpdate, db: DbSession, user
         )
     )
     cap.readme_md = extract_readme_text(pkg)
+    cap.validation_report = workflow_validation_report(data.workflow)
     cap.updated_at = datetime.utcnow()
     await db.commit()
     await db.refresh(cap)

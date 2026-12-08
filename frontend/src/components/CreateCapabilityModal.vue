@@ -97,7 +97,7 @@ const RISK_CHOICES = [
 const kindHint = computed(() => kindHintFor({ type: form.type, distribution: form.distribution }))
 const footHint = computed(() => {
   if (form.type === 'workflow') return '创建后进入编排画布；无需上传 zip'
-  if (canOnlineEdit(form.type)) return '创建后进入在线编辑；保存会生成能力包，也可稍后手动上传 zip'
+  if (canOnlineEdit(form.type)) return '创建后进入文件编辑。点模板生成必需文件，保存后写入能力包'
   if (form.type === 'plugin') return '创建后在详情页「文件预览」Tab 直接编辑/上传包内文件，审核通过后可一键加入'
   if (needsZipUpload(form.type)) return '创建后在详情页「文件预览」Tab 编辑或上传能力包，再提交审核'
   return '创建后为草稿，完善内容后提交审核'

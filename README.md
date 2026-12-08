@@ -71,8 +71,9 @@ Agent 拿到 skill / mcp 的三种来源：
 market/
 ├── backend/                 # FastAPI：Catalog / Governance / Consume
 │   ├── app/services/taxonomy.py   # 货架与语义
-│   ├── marketplace_mcp/           # 市场 MCP 桥（IDE / Agent 客户端）
+│   ├── marketplace_mcp/           # 市场 MCP 桥（IDE / Agent 客户端，本机开发用）
 │   └── ...
+├── packages/                # 待发布的能力包源（如 codegraph），由发布脚本打包上传
 ├── frontend/                # Vue 3：能力平台 / 我的能力 / 治理后台
 └── consumer/                # cap CLI：sync / install / run
 ```
@@ -98,6 +99,21 @@ cd frontend && npm install && npm run dev
 进阶：技能 / 连接器 / 编排函数 / 专家创建后会进入**在线编辑**（保存即生成能力包），再提交审核；也可先上架组件再发专家并在依赖里引用（依赖须已上架）。能力包仍以上传 zip 为主。
 
 MCP 注意：市场包必须是 `mcp.json` + `connection.json` + `tools.json` + `security.json`；不能直接上传 agent 仓里的 `mcp-server.json`。  
+
+### 连接器用「包目录」发布（不进任何后端源码）
+
+连接器的源码属于**被分发的产物**，不属于市场后端：放在 `packages/<name>/`（`mcp.json` + `connection.json` + `README.md` + `implementation/*.py`），由发布脚本现算 `tools.json` / `security.json` 再上传：
+
+```bash
+python scripts/publish_mcp_capability.py --market http://127.0.0.1:8093 \
+    --admin-password-file .admin-password \
+    --package-dir packages/codegraph --binding user --distribution local
+```
+
+- `--package-dir` 模式下 `--name/--version/--description` 可省略（读包内 `mcp.json`）；
+- `tools.json` 由实现自带 `--dump-tools` 输出，避免 schema 手抄过期（跑不通才回退源码扫描）；
+- 示例包见 `packages/codegraph/`（代码图谱只读工具：连接器只调市场 `/api/runtime/code/*`，由市场按调用者身份换票去问 RAG 并写 OBO 审计）。
+
 连接器若声明 `env`（如 `ERP_*` / `DB_*`），请在工作台 **业务密钥**（`/my/secrets`）托管；能力详情只显示是否已齐。本地轨仍可用 `cap install … --type mcp` 或本机 `mcp_servers.json`。
 
 ## 消费矩阵（两条主路径）

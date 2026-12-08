@@ -86,6 +86,95 @@ def _canon_type(t: Any) -> str:
     return _TYPE_ALIASES.get(str(t or ""), str(t or ""))
 
 
+# 与 frontend format.js 的节点名一致，提交失败时写给作者看
+_TYPE_LABELS = {
+    "start": "开始",
+    "end": "结束",
+    "answer": "回复",
+    "llm": "LLM",
+    "agent": "Agent",
+    "tool": "编排函数",
+    "skill": "技能",
+    "mcp": "连接器",
+    "workflow": "编排",
+    "approval": "审批",
+    "http": "HTTP",
+    "code": "代码",
+    "if_else": "条件",
+    "knowledge_retrieval": "知识检索",
+}
+
+
+def _node_label(node: dict[str, Any]) -> str:
+    return _TYPE_LABELS.get(_canon_type(node.get("type")), str(node.get("id") or "节点"))
+
+
+def workflow_publish_issues(definition: dict[str, Any] | None) -> list[str]:
+    """提交审核前的画布检查。保存草稿不调用。
+
+    单个节点可以没有连线（直接执行）。两个及以上节点必须落在同一条无向连通分量里，
+    否则「开始」和「结束」会各自跑完、流程并没有串起来。文案与 format.js 保持一致。
+    """
+    nodes = definition.get("nodes") if isinstance(definition, dict) else None
+    if not isinstance(nodes, list):
+        nodes = []
+    listed = [n for n in nodes if isinstance(n, dict) and n.get("id")]
+    if not listed:
+        return ["画布还没有节点。加上节点并连线后再提交审核。"]
+    if len(listed) < 2:
+        return []
+    parent = {str(n["id"]): str(n["id"]) for n in listed}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    edges = definition.get("edges") if isinstance(definition, dict) else None
+    for edge in edges or []:
+        if not isinstance(edge, dict):
+            continue
+        src, dst = str(edge.get("from") or ""), str(edge.get("to") or "")
+        if src in parent and dst in parent:
+            union(src, dst)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for node in listed:
+        groups.setdefault(find(str(node["id"])), []).append(node)
+    if len(groups) <= 1:
+        return []
+    sizes = list(groups.values())
+    largest = max(len(group) for group in sizes)
+    leaders = [group for group in sizes if len(group) == largest]
+    loose = listed if len(leaders) > 1 else [node for group in sizes if len(group) < largest for node in group]
+    loose_ids = {str(node["id"]) for node in loose}
+    labels: list[str] = []
+    for node in listed:
+        if str(node["id"]) not in loose_ids:
+            continue
+        label = _node_label(node)
+        if label not in labels:
+            labels.append(label)
+    shown = "、".join(labels) or "节点"
+    return [f"这些节点还没有连成一条流程：{shown}。连好后再提交审核。"]
+
+
+def workflow_validation_report(definition: dict[str, Any] | None) -> dict[str, Any]:
+    """写入 capabilities.validation_report，供审核清单自动勾上结构项。"""
+    errors = workflow_publish_issues(definition)
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": [],
+        "files": ["workflow.json", "README.md"],
+    }
+
+
 def load_workflow_definition(cap: Capability, require_nodes: bool = True) -> dict[str, Any]:
     if not cap.artifacts:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"工作流 {cap.name} 未上传能力包")

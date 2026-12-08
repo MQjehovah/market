@@ -23,6 +23,33 @@ def _skill_package(name: str) -> bytes:
 
 
 @pytest.mark.asyncio
+async def test_package_tree_empty_before_upload(client, publisher_headers):
+    """新建能力尚未上传包时，文件树返回空列表，而不是 404。"""
+    r = await client.post(
+        "/api/publish/capabilities",
+        headers=publisher_headers,
+        json={
+            "name": "空包文件树",
+            "description": "尚未上传",
+            "type": "skill",
+            "version": "1.0.0",
+            "category": "测试",
+            "tags": ["preview"],
+            "visibility": "internal",
+        },
+    )
+    assert r.status_code == 201, r.text
+    cap_id = r.json()["id"]
+
+    r = await client.get(f"/api/capabilities/{cap_id}/package/tree", headers=publisher_headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["files"] == []
+    assert body["artifact_filename"] == ""
+    assert body["artifact_size"] == 0
+
+
+@pytest.mark.asyncio
 async def test_package_tree_and_file_preview(client, publisher_headers, admin_headers):
     name = "预览测试技能"
     r = await client.post(

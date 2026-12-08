@@ -556,7 +556,37 @@ async def delete_capability(db: AsyncSession, cap: Capability) -> None:
     await delete_capability_row(db, cap, commit=True)
 
 
+def _report_block_reason(cap: Capability) -> str:
+    """校验报告里已经写明、提交和上架都不能绕过的原因。"""
+    report = cap.validation_report if isinstance(cap.validation_report, dict) else {}
+    errors = [str(item).strip() for item in (report.get("errors") or []) if str(item).strip()]
+    if report.get("ok") is False or errors:
+        return errors[0] if errors else "校验未通过，不能上架"
+    for item in report.get("warnings") or []:
+        text = str(item).strip()
+        if "example.invalid" in text or "仍是示例" in text:
+            return text
+    return ""
+
+
+async def _publish_block_reason(db: AsyncSession, cap: Capability) -> str:
+    """提交审核 / 通过上架前的硬性拦截。草稿保存不受影响。"""
+    if cap.type == "workflow":
+        from app.services.workflows import load_workflow_definition, workflow_publish_issues
+
+        await db.refresh(cap, attribute_names=["artifacts"])
+        if not cap.artifacts:
+            return "请先保存画布后再提交审核"
+        issues = workflow_publish_issues(load_workflow_definition(cap, require_nodes=False))
+        if issues:
+            return issues[0]
+    return _report_block_reason(cap)
+
+
 async def submit_for_review(db: AsyncSession, cap: Capability) -> Capability:
+    blocked = await _publish_block_reason(db, cap)
+    if blocked:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, blocked)
     if cap.type in PACKAGE_REQUIRED_TYPES:
         has_artifact = await db.scalar(
             select(CapabilityArtifact.id)
@@ -597,6 +627,10 @@ async def review_capability(
     target = {"approve": "published", "reject": "rejected", "return": "returned"}.get(action)
     if target is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知审核动作")
+    if action == "approve":
+        blocked = await _publish_block_reason(db, cap)
+        if blocked:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, blocked)
     _transition(cap, target)
     db.add(Review(capability_id=cap.id, reviewer_id=reviewer.id, action=action, comment=comment))
 

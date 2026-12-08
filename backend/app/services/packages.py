@@ -7,6 +7,7 @@ import json
 import re
 import zipfile
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, status
 
@@ -224,12 +225,23 @@ def validate_skill_meta(meta: dict[str, Any], label: str = "skill.json", *, requ
     return name
 
 
+def _placeholder_url_warning(url: str) -> str:
+    """模板地址 example.invalid 可以先存草稿，但不能提交审核。"""
+    host = (urlparse(str(url or "")).hostname or "").lower().rstrip(".")
+    if host == "example.invalid" or host.endswith(".invalid"):
+        return f"连接地址仍是示例 {url}，换成真实服务后再提交审核"
+    return ""
+
+
 def validate_mcp_connection(connection: dict[str, Any], label: str = "connection.json") -> list[str]:
     """共享 MCP connection 校验；返回 warnings（含 env / headers 密钥占位检查）。"""
     if not isinstance(connection, dict):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{label} 必须是 JSON 对象")
     warnings = _warn_hardcoded_env(connection.get("env"), f"{label}.env")
     warnings.extend(_warn_hardcoded_env(connection.get("headers"), f"{label}.headers"))
+    placeholder = _placeholder_url_warning(str(connection.get("url") or ""))
+    if placeholder:
+        warnings.append(placeholder)
     transport = connection.get("transport") or connection.get("type")
     if transport in ("stdio", None) and not connection.get("command") and not connection.get("url") and not connection.get("server"):
         if connection.get("url") or connection.get("server"):

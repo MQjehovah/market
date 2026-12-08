@@ -6,8 +6,9 @@ import { Background } from '@vue-flow/background'
 import { Controls } from '@vue-flow/controls'
 import { api } from '../api'
 import { authState } from '../stores/auth'
-import { TYPE_CATEGORIES, TYPE_LABELS, isOpenDraft } from '../utils/format'
+import { TYPE_CATEGORIES, TYPE_LABELS, isOpenDraft, workflowSubmitIssue } from '../utils/format'
 import StatusBadge from '../components/StatusBadge.vue'
+import ConfirmActionModal from '../components/ConfirmActionModal.vue'
 import WorkflowNode from '../components/workflow/WorkflowNode.vue'
 import VarInput from '../components/workflow/VarInput.vue'
 import HtmlPreview from '../components/workflow/HtmlPreview.vue'
@@ -984,12 +985,33 @@ async function save() {
   }
 }
 
+const confirmState = ref(null)
+
+function askSubmit() {
+  if (!meta.id || submitting.value) return
+  const draft = toEngineWorkflow()
+  const issue = workflowSubmitIssue(draft.nodes, draft.edges)
+  if (issue) {
+    error.value = issue
+    notice.value = ''
+    return
+  }
+  error.value = ''
+  confirmState.value = {
+    title: `提交「${meta.name.trim() || '这个编排'}」审核？`,
+    body: '提交后进入审核，审核期间不能改画布。要改请先撤回。通过后会立即上架。',
+    okText: '提交审核'
+  }
+}
+
 async function submitReview() {
   if (!meta.id || submitting.value) return
   submitting.value = true
   error.value = ''
   notice.value = ''
   try {
+    const saved = await save()
+    if (!saved) return
     const cap = await api.post(`/publish/capabilities/${meta.id}/submit`)
     meta.status = cap.status || 'reviewing'
     notice.value = '已提交审核'
@@ -998,6 +1020,11 @@ async function submitReview() {
   } finally {
     submitting.value = false
   }
+}
+
+function onConfirmOk() {
+  confirmState.value = null
+  submitReview()
 }
 
 /** @type {import('vue').Ref<AbortController | null>} */
@@ -1223,7 +1250,7 @@ function stateLabel(state) {
           class="btn btn-sm btn-success"
           type="button"
           :disabled="submitting"
-          @click="submitReview"
+          @click="askSubmit"
         >
           {{ submitting ? '提交中…' : '提交审核' }}
         </button>
@@ -1650,7 +1677,7 @@ function stateLabel(state) {
             <div>• 从左侧添加节点，拖拽节点底部手柄连接上下游；分支节点（条件/分类）有多个输出口</div>
             <div>• 市场能力节点引用已发布的 tool / agent / skill / mcp；连接器支持 op=call 调用工具</div>
             <div>• 变量：${input.字段} 引用入参；Dify 语法以 #node.field#（双花括号包裹）引用上游输出</div>
-            <div v-if="canEdit && meta.id && isOpenDraft(meta.status)">• 保存后为草稿，可在上方提交审核，通过后才会上架</div>
+            <div v-if="canEdit && meta.id && isOpenDraft(meta.status)">• 保存后为草稿。两个以上节点要连成一条流程，才能在上方提交审核</div>
             <div v-else>• 保存后为草稿。要提交审核，请到「我的能力」操作，通过后才会上架</div>
           </div>
         </template>
@@ -1679,6 +1706,16 @@ function stateLabel(state) {
         </div>
       </div>
     </div>
+
+    <ConfirmActionModal
+      :show="!!confirmState"
+      :title="confirmState?.title || ''"
+      :body="confirmState?.body || ''"
+      :ok-text="confirmState?.okText || '提交审核'"
+      :busy="submitting"
+      @ok="onConfirmOk"
+      @cancel="confirmState = null"
+    />
 
     <div v-if="runOpen" class="modal-mask" @click.self="runOpen = false">
       <div class="modal panel" style="width: 560px">

@@ -22,6 +22,8 @@ _EXPAND_FACTOR = 0.55
 _PUNCT = re.compile(r"[\s,，。.!！?？;；:：、|/\\]+")
 # 两字虚词单独命中说明时，会把不相干的长文案搜出来
 _STOP_CHARS = set("的了是在有和与或不没会能可要把这那个也都就而及被对从为以到中上下里着过还很更最")
+# 类型词做 2-gram 时不能单独命中。搜「走查技能」不应把说明里写了「技能」的其它能力都带出来。
+_TYPE_GRAMS = frozenset({"技能", "专家", "连接", "接器", "编排", "函数"})
 
 
 def _is_content_term(term: str) -> bool:
@@ -60,8 +62,13 @@ def tokenize_query(q: str) -> list[str]:
 def _field_haystacks(cap: Capability) -> dict[str, str]:
     tags = " ".join(str(t) for t in (cap.tags or []))
     readme = (getattr(cap, "readme_md", None) or "")[:2000]
+    title = " ".join(
+        part
+        for part in ((cap.name or ""), (getattr(cap, "display_name", None) or ""))
+        if part
+    )
     return {
-        "name": (cap.name or "").lower(),
+        "name": title.lower(),
         "category": (cap.category or "").lower(),
         "tags": tags.lower(),
         "description": (cap.description or "").lower(),
@@ -69,10 +76,13 @@ def _field_haystacks(cap: Capability) -> dict[str, str]:
     }
 
 
-def score_capability(cap: Capability, terms: list[str]) -> tuple[float, list[str]]:
+def score_capability(
+    cap: Capability, terms: list[str], *, query: str | None = None
+) -> tuple[float, list[str]]:
     """返回 (分数, 命中词)。分数为 0 表示未命中。"""
     if not terms:
         return 0.0, []
+    full = (query if query is not None else terms[0]).strip().lower()
     fields = _field_haystacks(cap)
     weights = {
         "name": 12.0,
@@ -86,6 +96,8 @@ def score_capability(cap: Capability, terms: list[str]) -> tuple[float, list[str
     matched_set: set[str] = set()
     content_hit = False
     for term in terms:
+        if term in _TYPE_GRAMS and term != full:
+            continue
         hit = False
         for key, hay in fields.items():
             if term in hay:

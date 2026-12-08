@@ -26,11 +26,11 @@ import {
   stars,
   formatSize,
   needsZipUpload,
-  EXAMPLE_PROMPTS,
   installCommandFor,
   canLocalInstallCapability,
   ownerProgressIndex,
   editRouteFor,
+  fileEditorLead,
   canOnlineEdit,
   mcpTrialMode,
   assetUrl,
@@ -213,14 +213,16 @@ const consumerHint = computed(() => {
     return '「加入」是授权你使用。云端可以直接用，也可以装到本机。'
   }
   if (dist === 'remote') return '已加入，在对话里直接用。'
-  if (dist === 'local') return '已加入。要在本机用，打开下面的「其他方式」。'
-  return '已加入。云端可以直接用；要装到本机，打开下面的「其他方式」。'
+  if (dist === 'local') return '已加入。要装到本机，用下面的安装命令或下载压缩包。'
+  return '已加入。云端可以直接用；要装到本机，用下面的安装命令或下载压缩包。'
 })
 
 const ownerNextHint = computed(() => {
   if (cap.value?.status === 'reviewing') return '已提交，等待其他管理员审核。审核期间不能改文件，要改请先撤回。'
   if (cap.value?.status === 'returned') return '已打回。按意见修改后可以重新提交。'
   if (cap.value?.status === 'rejected') return '已驳回。按意见修改后可以重新提交。'
+  const block = reviewBlockReason(cap.value)
+  if (block && ['draft', 'returned', 'rejected'].includes(cap.value?.status)) return block
   if (needsPackageFirst.value) return '先完善内容并保存，再提交审核。'
   if (canSubmit.value) return '内容已齐，可以提交审核。'
   return '完善内容后提交审核，上架后才能加入。'
@@ -517,14 +519,8 @@ const exampleList = computed(() => {
   if (!cap.value) return []
   const schema = cap.value.input_schema || {}
   const custom = schema.examples || schema.example_prompts
-  if (Array.isArray(custom) && custom.length) return custom.map(String)
-  const raw = EXAMPLE_PROMPTS[cap.value.type] || []
-  const items = raw.map((s) =>
-    s.replaceAll('<name>', cap.value.name).replaceAll('<plugin>', cap.value.name)
-  )
-  // remote 云端能力不展示安装类示例
-  if (isRemoteOnly.value) return items.filter((s) => !/cap install|--mode local/i.test(s))
-  return items
+  if (!Array.isArray(custom) || !custom.length) return []
+  return custom.map(String).map((s) => s.trim()).filter(Boolean)
 })
 const contentTab = ref('intro')
 // ── 工作流"作为应用"运行 ──
@@ -1322,6 +1318,22 @@ function askReview(action) {
   }
 }
 
+function askSubmit() {
+  const block = reviewBlockReason(cap.value)
+  if (block) {
+    error.value = block
+    return
+  }
+  const name = cap.value?.display_name || cap.value?.name || '这个能力'
+  confirmState.value = {
+    kind: 'submit',
+    title: `提交「${name}」审核？`,
+    body: '提交后进入审核，审核期间不能改文件。要改请先撤回。通过后会立即上架。',
+    okText: '提交审核',
+    danger: false
+  }
+}
+
 function askApprove() {
   if (approveBlock.value || !allReviewChecked.value) return
   const name = cap.value?.display_name || cap.value?.name || ''
@@ -1356,6 +1368,7 @@ async function onConfirmOk() {
   confirmState.value = null
   if (!state) return
   if (state.kind === 'remove-mine') await removeMine()
+  else if (state.kind === 'submit') doAction(`/publish/capabilities/${props.id}/submit`)
   else if (state.kind === 'review') submitReview(state.action)
   else if (state.kind === 'status') doAction(state.path)
   else if (state.kind === 'delete-cap') await removeCap(true)
@@ -1936,6 +1949,13 @@ function focusPackagePanel() {
   setContentTab('files')
 }
 
+function scrollToPackageEditor() {
+  setContentTab('files')
+  nextTick(() => {
+    document.getElementById('package-editor')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
 /** 统一在线编辑入口：workflow 走可视化编排器；已发布→开新版；草稿→打开文件编辑器 */
 function goEdit() {
   // 已发布（含工作流）→ 开新版草稿再编辑
@@ -2291,7 +2311,7 @@ onMounted(() => {
                 <p class="guide-lead">这个能力包装了 {{ pluginComponents.length }} 个组件。</p>
                 <button class="btn btn-sm" type="button" @click="setContentTab('components')">查看组件</button>
               </div>
-              <div v-if="isOwner || isAdmin" class="guide-note">
+              <div v-if="isOwner" class="guide-note">
                 补一份 README，别人会更容易理解这个能力。
                 <div class="fallback-cta">
                   <router-link
@@ -2632,12 +2652,10 @@ onMounted(() => {
         </div>
 
         <div v-if="contentTab === 'files'">
-          <section class="panel">
+          <section id="package-editor" class="panel">
             <h2 class="detail-section-title">文件</h2>
             <p class="muted" style="font-size: 13px; margin: 0 0 12px">
-              <template v-if="canEditPackage">
-                多文件/文件夹在线编辑：新增文件与文件夹、上传多个文件或整个文件夹、重命名/删除；技能可用「技能模板」一键生成 SKILL.md 与 references/、scripts/、assets/。保存后写入能力包。
-              </template>
+              <template v-if="canEditPackage">{{ fileEditorLead(cap.type) }}</template>
               <template v-else-if="cap.status === 'reviewing'">
                 审核中不能修改这一包。{{ isOwner ? '要改请先撤回。' : '' }}
               </template>
@@ -2649,6 +2667,7 @@ onMounted(() => {
               :can-edit="true"
               :type="cap.type"
               :name="cap.name"
+              :display-name="displayName"
               @saved="load"
             />
             <PackagePreview v-else-if="(cap.artifacts || []).length" :capability-id="cap.id" />
@@ -2926,7 +2945,7 @@ onMounted(() => {
                 v-if="canSubmit"
                 class="btn btn-success"
                 type="button"
-                @click="doAction(`/publish/capabilities/${props.id}/submit`)"
+                @click="askSubmit"
               >提交审核</button>
               <button v-if="canWithdraw" class="btn" type="button" @click="withdrawReview">撤回审核</button>
               <button v-if="canDelete" class="btn btn-danger" type="button" @click="askRemoveCap">删除</button>
@@ -3145,14 +3164,20 @@ onMounted(() => {
                 v-if="canSubmit"
                 class="btn btn-block btn-lg btn-success"
                 type="button"
-                @click="doAction(`/publish/capabilities/${props.id}/submit`)"
+                @click="askSubmit"
               >提交审核</button>
               <router-link
-                v-if="preferOnlineEdit && (canEdit || isAdmin)"
+                v-if="preferOnlineEdit && (canEdit || isAdmin) && contentTab !== 'files'"
                 :to="onlineEditPath"
                 class="btn btn-block"
                 :class="canSubmit ? '' : 'btn-primary btn-lg'"
               >在线编辑</router-link>
+              <button
+                v-else-if="preferOnlineEdit && (canEdit || isAdmin) && contentTab === 'files' && needsPackageFirst"
+                class="btn btn-block btn-primary btn-lg"
+                type="button"
+                @click="scrollToPackageEditor"
+              >去保存能力包</button>
               <button v-if="canWithdraw" class="btn btn-block" type="button" @click="withdrawReview">撤回审核</button>
             </div>
           </template>
@@ -3799,7 +3824,6 @@ onMounted(() => {
 h3 { margin: 0 0 12px; }
 @media (max-width: 960px) {
   .detail-layout { grid-template-columns: 1fr; gap: 20px; }
-  .detail-aside { order: -1; }
   .hero-top { grid-template-columns: 48px minmax(0, 1fr); gap: 14px; }
   .detail-title { font-size: 22px; line-height: 30px; }
   .detail-hero-icon { width: 48px; height: 48px; font-size: 18px; border-radius: 10px; }
