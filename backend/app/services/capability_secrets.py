@@ -177,7 +177,9 @@ USER_CREDS_MISSING_HEADER = "X-Market-Error-Code"
 
 def is_user_bound(cap) -> bool:
     """能力是否按提问者身份执行（binding=user / user_only）；默认 service（平台身份）。"""
-    return (getattr(cap, "binding", None) or "service") in ("user", "user_only")
+    from app.schemas import canonical_binding
+
+    return canonical_binding(getattr(cap, "binding", None)) in ("user", "user_only")
 
 
 def is_user_only(cap) -> bool:

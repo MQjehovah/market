@@ -1497,3 +1497,16 @@ async def test_personal_secrets_survive_new_capability_version(
     )
     assert r.status_code == 200, r.text
     assert r.json()["complete"] is True
+
+
+def test_legacy_user_and_service_binding_reads_as_user():
+    from types import SimpleNamespace
+
+    from app.schemas import CapabilityBase, canonical_binding
+    from app.services.capability_secrets import is_user_bound
+
+    assert canonical_binding("user&service") == "user"
+    cap = CapabilityBase(name="legacy", type="mcp", binding="user&service")
+    assert cap.binding == "user"
+    assert is_user_bound(SimpleNamespace(binding="user&service")) is True
+    assert is_user_bound(SimpleNamespace(binding="not-a-binding")) is False

@@ -57,6 +57,11 @@ async def _auto_migrate(conn) -> None:
         ts_type = "TIMESTAMP" if sync_conn.dialect.name == "postgresql" else "DATETIME"
         if "capabilities" not in inspector.get_table_names():
             return
+        # 旧数据把「用户+平台」写成 user&service，读出来无法通过响应模型，列表接口会 500。
+        sync_conn.exec_driver_sql(
+            "UPDATE capabilities SET binding = 'user' "
+            "WHERE binding IN ('user&service', 'user+service')"
+        )
         cols = {c["name"] for c in inspector.get_columns("capabilities")}
         if "input_schema" not in cols:
             sync_conn.exec_driver_sql(

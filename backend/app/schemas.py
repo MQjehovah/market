@@ -47,6 +47,16 @@ STATUS_LEVELS = ("draft", "reviewing", "published", "deprecated", "archived", "r
 ROLES = ("admin", "user")  # 内置；自定义角色存 roles 表，写入时校验
 
 
+def canonical_binding(value: Any) -> str:
+    """执行身份只允许三档。历史值 ``user&service`` 就是现在的「用户+平台」(user)。"""
+    raw = str(value or "service").strip()
+    if raw in ("user&service", "user+service"):
+        return "user"
+    if raw in ("user", "service", "user_only"):
+        return raw
+    return "service"
+
+
 def _normalize_role(value: Any) -> Any:
     """历史 ``publisher`` 角色并入 ``user``（发布者角色已取消，所有登录用户均可发布）。"""
     if value is None:
@@ -158,6 +168,11 @@ class CapabilityBase(BaseModel):
     binding: Literal["user", "service", "user_only"] = "service"
     risk_default: Literal["read", "write", "destructive"] = "read"
     data_domain: str = Field(default="", max_length=64)
+
+    @field_validator("binding", mode="before")
+    @classmethod
+    def normalize_binding(cls, value: Any) -> str:
+        return canonical_binding(value)
 
     @field_validator("version")
     @classmethod
