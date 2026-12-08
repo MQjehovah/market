@@ -75,7 +75,123 @@ def extract_tools(server_src: str) -> list[dict]:
     return names
 
 
+def _load_package_dir(pkg_dir: str) -> tuple[dict | None, dict | None, list[str]]:
+    """读包目录：返回 (mcp_meta, connection, implementation 文件列表)。
+
+    `tools.json` 不从这里读——由实现自报（`--dump-tools`），避免 schema 手抄过期。
+    """
+    meta_path = os.path.join(pkg_dir, "mcp.json")
+    if not os.path.isfile(meta_path):
+        alt = os.path.join(pkg_dir, "server.json")
+        if not os.path.isfile(alt):
+            raise SystemExit(f"包目录缺少 mcp.json：{pkg_dir}")
+        meta_path = alt
+    with open(meta_path, encoding="utf-8-sig") as fh:
+        meta = json.load(fh)
+    conn_path = os.path.join(pkg_dir, "connection.json")
+    conn = None
+    if os.path.isfile(conn_path):
+        with open(conn_path, encoding="utf-8-sig") as fh:
+            conn = json.load(fh)
+    impl_dir = os.path.join(pkg_dir, "implementation")
+    impls: list[str] = []
+    for root, _dirs, names in os.walk(impl_dir):
+        for name in sorted(names):
+            if name.endswith(".py"):
+                impls.append(os.path.join(root, name))
+    if not impls:
+        raise SystemExit(f"包目录缺少 implementation/*.py：{pkg_dir}")
+    impls.sort(key=lambda p: (0 if os.path.basename(p) == "server.py" else 1, p))
+    return meta, conn, impls
+
+
+def _dump_tools(entry: str) -> list[dict]:
+    """跑实现自带的 `--dump-tools` 取工具清单；失败则回退正则扫描。"""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            [sys.executable, entry, "--dump-tools"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            cwd=os.path.dirname(entry),
+            check=True,
+        ).stdout
+        data = json.loads(out)
+        tools = data.get("tools") if isinstance(data, dict) else data
+        if isinstance(tools, list) and tools:
+            return tools
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [warn] --dump-tools 失败，回退源码扫描: {exc}")
+    with open(entry, encoding="utf-8") as fh:
+        return extract_tools(fh.read())
+
+
+def build_package_from_dir(args) -> str:
+    """把已有的包目录（mcp.json + connection.json + implementation/）打成 zip。"""
+    pkg_dir = os.path.abspath(args.package_dir)
+    meta, conn, impls = _load_package_dir(pkg_dir)
+    name = args.name or str(meta.get("name") or "").strip()
+    if not name:
+        raise SystemExit("包目录 mcp.json 缺少 name（或用 --name 指定）")
+    version = args.version or str(meta.get("version") or "1.0.0")
+    description = args.description or str(meta.get("description") or "")
+
+    out = args.output or f"/tmp/{name}-{version}.zip"
+    entry = impls[0]
+    if conn is None:
+        conn = {
+            "name": name,
+            "transport": "stdio",
+            "command": "python",
+            "args": [f"implementation/{os.path.relpath(entry, os.path.join(pkg_dir, 'implementation'))}"],
+        }
+    env = {}
+    for pair in args.env or []:
+        if "=" not in pair:
+            print(f"  [warn] 忽略非法 --env: {pair}")
+            continue
+        k, v = pair.split("=", 1)
+        env[k.strip()] = v.strip()
+    if env:
+        conn.setdefault("env", {}).update(env)
+
+    tools = _dump_tools(entry)
+    mcp_meta = {
+        "name": name,
+        "description": description,
+        "version": version,
+        "category": str(meta.get("category") or ""),
+        "tags": list(meta.get("tags") or []),
+    }
+    sec = {"notes": args.security_notes or "凭证走 ${VAR} 占位符（在市场「我的密钥」中配置）"}
+
+    readme_path = os.path.join(pkg_dir, "README.md")
+    if os.path.isfile(readme_path):
+        with open(readme_path, encoding="utf-8") as fh:
+            readme = fh.read()
+    else:
+        readme = f"# {name}\n\n{description}\n\n- 传输：stdio（平台侧解压 implementation 后拉起）\n"
+
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("connection.json", json.dumps(conn, ensure_ascii=False, indent=2))
+        z.writestr("mcp.json", json.dumps(mcp_meta, ensure_ascii=False, indent=2))
+        z.writestr("tools.json", json.dumps({"tools": tools}, ensure_ascii=False, indent=2))
+        z.writestr("security.json", json.dumps(sec, ensure_ascii=False, indent=2))
+        z.writestr("README.md", readme)
+        for path in impls:
+            rel = os.path.relpath(path, pkg_dir).replace(os.sep, "/")
+            z.write(path, rel)
+    print(f"  已打包: {out}（工具 {len(tools)} 个，实现 {len(impls)} 个）")
+    return out
+
+
 def build_package(args) -> str:
+    if getattr(args, "package_dir", ""):
+        return build_package_from_dir(args)
     out = args.output or f"/tmp/{args.name}-{args.version}.zip"
     server_src = open(args.server, encoding="utf-8").read()
     tools = extract_tools(server_src)
@@ -129,9 +245,12 @@ def main() -> int:
     ap.add_argument("--market", default="http://127.0.0.1:8093")
     ap.add_argument("--admin-password-file", required=True)
     ap.add_argument("--admin-user", default="admin")
-    ap.add_argument("--name", required=True)
-    ap.add_argument("--version", default="1.0.0")
-    ap.add_argument("--server", required=True, help="server 入口 .py 路径")
+    ap.add_argument("--name", default="", help="能力名；--package-dir 模式下省略则取包内 mcp.json")
+    ap.add_argument("--version", default="", help="版本；--package-dir 模式下省略则取包内 mcp.json")
+    ap.add_argument("--server", default="", help="server 入口 .py 路径（单文件模式）")
+    ap.add_argument("--package-dir", default="",
+                    help="包目录模式：目录即包（mcp.json/connection.json/implementation/README.md），"
+                         "tools.json 由实现 --dump-tools 现算")
     ap.add_argument("--extra", action="append", help="随包附件（如 env_guard.py），可多次")
     ap.add_argument("--env", action="append", help="connection.json 的 env 键值（KEY=VALUE），可多次；值用 ${VAR} 占位符")
     ap.add_argument("--binding", default="service", choices=["user", "service", "user_only"],
@@ -144,6 +263,20 @@ def main() -> int:
     ap.add_argument("--verify-token-file", default="")
     ap.add_argument("--skip-approve", action="store_true")
     args = ap.parse_args()
+
+    if not args.package_dir and not args.server:
+        ap.error("需要 --server（单文件）或 --package-dir（包目录）之一")
+
+    # 包目录模式下 name/version 可来自包内 mcp.json，先解析再打包
+    if args.package_dir:
+        pkg_meta, _conn, _impls = _load_package_dir(os.path.abspath(args.package_dir))
+        args.name = args.name or str(pkg_meta.get("name") or "").strip()
+        args.version = args.version or str(pkg_meta.get("version") or "1.0.0").strip()
+        args.description = args.description or str(pkg_meta.get("description") or "").strip()
+    else:
+        args.version = args.version or "1.0.0"
+    if not args.name:
+        ap.error("缺少能力名 --name")
 
     pack = build_package(args)
 

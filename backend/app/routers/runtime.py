@@ -33,6 +33,7 @@ from app.services.marketplace import (
     record_usage,
     resolve_capability,
 )
+from app.services.self_env import self_env_overlay
 from app.services.capabilities import to_capability_out
 from app.services.service_tokens import is_service_token, require_service_scope
 
@@ -177,6 +178,9 @@ async def mcp_connect(name: str, db: DbSession, user: RuntimeUser):
     user_env: dict[str, str] = {}
     if is_user_bound(cap):
         user_env = await require_user_bound_env(db, cap, user, platform_env=platform_env)
+        # 用户级能力由市场按调用者身份拉起：补上自家地址 + 调用者令牌，
+        # 连接器才能回调 /api/runtime/*（平台托管项，非个人凭据；见 services/self_env.py）
+        user_env = {**user_env, **self_env_overlay(user)}
     owner = f"user:{getattr(user, 'id', '') or ''}"
     bridge = MCPBridge(gateway_loader=_gateway_loader, env=platform_env, owner_key=owner)
     try:
@@ -238,6 +242,8 @@ async def mcp_call(
     user_env: dict[str, str] = {}
     if is_user_bound(cap):
         user_env = await require_user_bound_env(db, cap, user, platform_env=platform_env)
+        # 同 mcp_connect：用户级连接器要能回调市场（见 services/self_env.py）
+        user_env = {**user_env, **self_env_overlay(user)}
     bridge = MCPBridge(gateway_loader=_gateway_loader, env=platform_env)
     t0 = time.monotonic()
     result_status = "ok"

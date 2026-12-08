@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     mcp_gateway_circuit_cooldown_seconds: int = 60
     # /stream 单请求（JSON-RPC）转发超时秒数；<=0 关闭，/sse 长连接不受此限
     mcp_gateway_request_timeout: float = 60.0
+    # 传给用户级（binding=user/user_only）连接器的自家地址：连接器子进程与市场同宿主，
+    # 默认回环即可；容器/反代部署时覆盖 MARKET_SELF_URL。
+    market_self_url: str = "http://127.0.0.1:8093"
 
     # 用户业务密钥托管：Fernet 密钥；开发留空可由 JWT_SECRET 派生；生产必须单独配置
     secret_vault_key: str = ""

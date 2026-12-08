@@ -138,7 +138,11 @@ def declared_env_keys(cap) -> list[str]:
 
     与 dashboard 投影（services/dashboard_consume.py）的口径保持一致，便于前端提示。
     binding=user/user_only 时，个人凭据键即本清单（配置项固定，平台/个人只是值来源不同）。
+
+    `MARKET_URL` / `MARKET_TOKEN` 是平台托管项（内核/市场按调用者注入，见 services/self_env.py），
+    不是个人凭据：留着会把「平台替我注入」误判成「用户必须先填」，用户级能力直接被 403。
     """
+    from app.services.self_env import is_reserved_env_key
     schema = getattr(cap, "input_schema", None) or {}
     keys: list[str] = []
     if isinstance(schema, dict):
@@ -162,7 +166,7 @@ def declared_env_keys(cap) -> list[str]:
             logger.debug(
                 "declared_env 读取能力包失败 cap=%s: %s", getattr(cap, "name", "?"), exc
             )
-    return sorted(dict.fromkeys(keys))
+    return sorted(k for k in dict.fromkeys(keys) if not is_reserved_env_key(k))
 
 
 # 「个人凭据缺失」机器可读标记（响应头）：前端据此引导用户配置个人凭据。

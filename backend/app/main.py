@@ -20,6 +20,7 @@ from app.routers import (
     auth,
     authoring,
     bindings,
+    code_graph,
     customize_edit,
     mcp_edit,
     my,
@@ -114,6 +115,7 @@ app.include_router(portal.router)
 app.include_router(publish.router)
 app.include_router(admin.router)
 app.include_router(runtime.router)
+app.include_router(code_graph.router)
 app.include_router(assemble.router)
 app.include_router(workflows.router)
 app.include_router(bindings.router)
