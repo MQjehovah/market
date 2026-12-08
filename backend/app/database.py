@@ -53,6 +53,8 @@ async def _auto_migrate(conn) -> None:
 
     def _do(sync_conn) -> None:
         inspector = inspect(sync_conn)
+        # PostgreSQL 没有 DATETIME，对应类型是 TIMESTAMP。SQLite 仍用 DATETIME。
+        ts_type = "TIMESTAMP" if sync_conn.dialect.name == "postgresql" else "DATETIME"
         if "capabilities" not in inspector.get_table_names():
             return
         cols = {c["name"] for c in inspector.get_columns("capabilities")}
@@ -160,8 +162,6 @@ async def _auto_migrate(conn) -> None:
         if "service_tokens" in tables:
             st_cols = {c["name"] for c in inspector.get_columns("service_tokens")}
             if "revoked_at" not in st_cols:
-                # PostgreSQL 没有 DATETIME，对应类型是 TIMESTAMP
-                ts_type = "TIMESTAMP" if sync_conn.dialect.name == "postgresql" else "DATETIME"
                 sync_conn.exec_driver_sql(
                     f"ALTER TABLE service_tokens ADD COLUMN revoked_at {ts_type}"
                 )
@@ -188,8 +188,8 @@ async def _auto_migrate(conn) -> None:
                     "ALTER TABLE workflow_executions ADD COLUMN runtime JSON DEFAULT '{}'"
                 )
             for col, ddl in (
-                ("started_at", "ALTER TABLE workflow_executions ADD COLUMN started_at DATETIME"),
-                ("finished_at", "ALTER TABLE workflow_executions ADD COLUMN finished_at DATETIME"),
+                ("started_at", f"ALTER TABLE workflow_executions ADD COLUMN started_at {ts_type}"),
+                ("finished_at", f"ALTER TABLE workflow_executions ADD COLUMN finished_at {ts_type}"),
                 ("duration_ms", "ALTER TABLE workflow_executions ADD COLUMN duration_ms INTEGER DEFAULT 0"),
                 ("failed_node_id", "ALTER TABLE workflow_executions ADD COLUMN failed_node_id VARCHAR(128) DEFAULT ''"),
                 ("parent_execution_id", "ALTER TABLE workflow_executions ADD COLUMN parent_execution_id VARCHAR(36) DEFAULT ''"),
@@ -222,7 +222,7 @@ async def _auto_migrate(conn) -> None:
                 )
             if "deleted_at" not in user_cols:
                 sync_conn.exec_driver_sql(
-                    "ALTER TABLE users ADD COLUMN deleted_at DATETIME"
+                    f"ALTER TABLE users ADD COLUMN deleted_at {ts_type}"
                 )
             # 发布者角色已取消：历史 publisher 统一并入 user
             sync_conn.exec_driver_sql("UPDATE users SET role = 'user' WHERE role = 'publisher'")
@@ -236,23 +236,23 @@ async def _auto_migrate(conn) -> None:
             cap_cols = {c["name"] for c in inspector.get_columns("capabilities")}
             if "deleted_at" not in cap_cols:
                 sync_conn.exec_driver_sql(
-                    "ALTER TABLE capabilities ADD COLUMN deleted_at DATETIME"
+                    f"ALTER TABLE capabilities ADD COLUMN deleted_at {ts_type}"
                 )
         if "workflow_executions" in tables:
             wf_cols2 = {c["name"] for c in inspector.get_columns("workflow_executions")}
             if "deleted_at" not in wf_cols2:
                 sync_conn.exec_driver_sql(
-                    "ALTER TABLE workflow_executions ADD COLUMN deleted_at DATETIME"
+                    f"ALTER TABLE workflow_executions ADD COLUMN deleted_at {ts_type}"
                 )
         if "user_secrets" in tables:
             sec_cols = {c["name"] for c in inspector.get_columns("user_secrets")}
             if "expires_at" not in sec_cols:
                 sync_conn.exec_driver_sql(
-                    "ALTER TABLE user_secrets ADD COLUMN expires_at DATETIME"
+                    f"ALTER TABLE user_secrets ADD COLUMN expires_at {ts_type}"
                 )
             if "rotated_at" not in sec_cols:
                 sync_conn.exec_driver_sql(
-                    "ALTER TABLE user_secrets ADD COLUMN rotated_at DATETIME"
+                    f"ALTER TABLE user_secrets ADD COLUMN rotated_at {ts_type}"
                 )
 
     await conn.run_sync(_do)
