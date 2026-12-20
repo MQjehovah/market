@@ -35,6 +35,7 @@ services:
       - APP_ENV=${APP_ENV:-production}
       - TZ=Asia/Shanghai
       - WORKFLOW_SCHEDULER_IN_APP=${WORKFLOW_SCHEDULER_IN_APP:-0}
+      - TRIGGER_SCHEDULER_IN_APP=${TRIGGER_SCHEDULER_IN_APP:-0}
       - ROOT_PATH=/market
       - PORT=8093
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}

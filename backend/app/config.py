@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     # 内嵌定时触发器开关：多 worker 生产部署请置 0（WORKFLOW_SCHEDULER_IN_APP=0），
     # 改用独立调度进程 `python -m app.scheduler`（扫描→到期后 HTTP 派发给 worker 执行）。
     workflow_scheduler_in_app: bool = True
+    # 独立触发层（triggers 表）的 schedule 调度开关：默认关，避免测试/多 worker 干扰；
+    # 生产在 Market web 容器设 TRIGGER_SCHEDULER_IN_APP=1（跨进程锁领取，同分钟只跑一次）。
+    trigger_scheduler_in_app: bool = False
 
     # 数据库
     database_url: str = "sqlite+aiosqlite:///./data/marketplace.db"

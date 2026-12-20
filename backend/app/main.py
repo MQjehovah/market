@@ -29,6 +29,7 @@ from app.routers import (
     skill_edit,
     tool_edit,
     workflows,
+    triggers,
     mcp_gateway,
 )
 from app.models import MCPGatewayServer
@@ -58,12 +59,16 @@ async def lifespan(app: FastAPI):
         await ensure_dingtalk_capabilities(session)
         await session.commit()
     from app.services.workflow_triggers import start_scheduler, stop_scheduler
+    from app.services.triggers import start_trigger_scheduler, stop_trigger_scheduler
 
     if get_settings().workflow_scheduler_in_app:
         start_scheduler()
+    if get_settings().trigger_scheduler_in_app:
+        start_trigger_scheduler()
     try:
         yield
     finally:
+        await stop_trigger_scheduler()
         await stop_scheduler()
         await gateway_registry.shutdown()
 
@@ -103,6 +108,7 @@ app.include_router(admin.router)
 app.include_router(runtime.router)
 app.include_router(assemble.router)
 app.include_router(workflows.router)
+app.include_router(triggers.router)
 app.include_router(bindings.router)
 app.include_router(capability_auth.router)
 app.include_router(my.router)

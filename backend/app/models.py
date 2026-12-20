@@ -546,3 +546,62 @@ class CapabilityCollaborator(Base):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True, nullable=False)
     added_by: Mapped[str] = mapped_column(String(36), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class Trigger(Base):
+    """独立触发器：source（何时/什么事件）→ target（agent/workflow）→ delivery。"""
+
+    __tablename__ = "triggers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    source_type: Mapped[str] = mapped_column(String(32), default="schedule", index=True)
+    # schedule | webhook | gitlab（后续扩展 im_event 等）
+    source_config: Mapped[dict] = mapped_column(
+        MutableDict.as_mutable(JSON), default=MutableDict
+    )
+    filter: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
+    target_type: Mapped[str] = mapped_column(String(16), default="agent")
+    # agent | workflow
+    target_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    target_version: Mapped[str] = mapped_column(String(50), default="")
+    target_input: Mapped[dict] = mapped_column(
+        MutableDict.as_mutable(JSON), default=MutableDict
+    )
+    delivery: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_status: Mapped[str] = mapped_column(String(20), default="")
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    run_count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class TriggerRun(Base):
+    """每次触发器的执行记录：事件摘要、目标结果、投递结果。"""
+
+    __tablename__ = "trigger_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    trigger_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("triggers.id"), index=True
+    )
+    trigger_name: Mapped[str] = mapped_column(String(128), default="", index=True)
+    source_type: Mapped[str] = mapped_column(String(32), default="")
+    event: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
+    status: Mapped[str] = mapped_column(String(20), default="running", index=True)
+    # running | succeeded | failed
+    target_type: Mapped[str] = mapped_column(String(16), default="")
+    target_name: Mapped[str] = mapped_column(String(255), default="")
+    target_ref: Mapped[str] = mapped_column(String(128), default="")
+    output_text: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    delivery: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
+    created_by: Mapped[str] = mapped_column(String(36), default="", index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
