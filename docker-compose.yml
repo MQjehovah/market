@@ -65,6 +65,15 @@ services:
       - DWS_MAX_FILE_MB=${DWS_MAX_FILE_MB:-50}
       - DWS_CALL_TIMEOUT=${DWS_CALL_TIMEOUT:-180}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-https://ai.xzrobot.com/market}
+      # IM 通道适配（单机器人试点）：IM 机器人 mention → Market A2A 专家 → 回写 IM
+      - IM_CHANNEL_ENABLED=${IM_CHANNEL_ENABLED:-0}
+      - IM_BASE_URL=${IM_BASE_URL:-}
+      - IM_APP_KEY=${IM_APP_KEY:-}
+      - IM_CHANNEL_SERVICE_TOKEN=${IM_CHANNEL_SERVICE_TOKEN:-}
+      - IM_CHANNEL_BOT_ID=${IM_CHANNEL_BOT_ID:-}
+      - IM_CHANNEL_AGENT=${IM_CHANNEL_AGENT:-}
+      - IM_CHANNEL_WEBHOOK_SECRET=${IM_CHANNEL_WEBHOOK_SECRET:-}
+      - IM_CHANNEL_TIMEOUT=${IM_CHANNEL_TIMEOUT:-300}
       - DWS_CLIENT_ID=${DWS_CLIENT_ID:-}
       - DWS_CLIENT_SECRET=${DWS_CLIENT_SECRET:-}
       # 安全灰度: 出网白名单(防 SSRF) 与 scope 收窄(默认关; 见 README/docs)

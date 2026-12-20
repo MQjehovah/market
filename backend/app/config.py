@@ -75,6 +75,19 @@ class Settings(BaseSettings):
     # 公网前端根地址（用于返回能力登录链接），例如 https://ai.xzrobot.com/market
     public_base_url: str = "http://localhost:5173"
 
+    # IM 通道适配：IM 机器人 mention 事件 → Market A2A 专家 → 用机器人 App Key 回写 IM。
+    # 单机器人试点配置；webhookSecret 非空时校验 X-IM-Signature。
+    im_channel_enabled: bool = False
+    im_base_url: str = ""
+    im_app_key: str = ""
+    im_channel_service_token: str = ""
+    im_channel_bot_id: str = ""
+    im_channel_agent: str = ""
+    im_channel_webhook_secret: str = ""
+    im_channel_timeout: int = 300
+    im_channel_max_concurrency: int = 3
+    im_channel_reply_max_chars: int = 3500
+
     # 工具沙箱
     tool_timeout_seconds: int = 15
     tool_max_output_bytes: int = 2 * 1024 * 1024

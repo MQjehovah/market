@@ -20,6 +20,7 @@ from app.routers import (
     bindings,
     capability_auth,
     customize_edit,
+    im_channel,
     mcp_edit,
     my,
     portal,
@@ -114,6 +115,7 @@ app.include_router(customize_edit.rule_router)
 app.include_router(customize_edit.command_router)
 app.include_router(customize_edit.hook_router)
 app.include_router(mcp_gateway.router)
+app.include_router(im_channel.router)
 app.include_router(a2a_router)
 app.include_router(well_known_router)
 
