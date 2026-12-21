@@ -27,12 +27,13 @@ from app.database import SessionLocal  # noqa: E402
 from app.models import Capability, User  # noqa: E402
 from app.services.capability_package import apply_package  # noqa: E402
 
-CAPABILITY_NAME = "IM 会话助手"
+# 能力名（用于绑定/路由）只能用字母数字下划线连字符与点；中文也属 \w，但不能带空格
+CAPABILITY_NAME = "IM会话助手"
 CAPABILITY_TITLE = "IM 会话助手"
 VERSION = "1.0.0"
 
 PROMPT_MD = """---
-name: IM 会话助手
+name: IM会话助手
 description: 公司 IM 会话助手：总结会话、回答上下文问题、提取行动项、起草回复。
 ---
 
