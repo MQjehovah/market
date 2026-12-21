@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from app.config import get_settings
 from app.services import im_channel
-from app.services.im_channel import ImChannelTarget, ImEnvelope
+from app.services.im_channel import ImEnvelope, resolve_channel_target
 
 logger = logging.getLogger("market.im_channel_router")
 
@@ -109,10 +109,10 @@ def verify_im_signature(
 @router.post("/webhook")
 async def im_webhook(request: Request):
     settings = get_settings()
-    if (
-        not settings.im_channel_enabled
-        or not settings.im_channel_agent
-        or not settings.im_channel_bot_id
+    if not settings.im_channel_enabled:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "IM 通道未配置")
+    if not (settings.im_channel_bindings or "").strip() and (
+        not settings.im_channel_agent or not settings.im_channel_bot_id
     ):
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "IM 通道未配置")
 
@@ -128,11 +128,15 @@ async def im_webhook(request: Request):
         detail = str(first.get("msg") or "信封字段不合法")
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"请求体有误：{detail}") from exc
 
-    bot_id = envelope.bot_id()
-    if bot_id != settings.im_channel_bot_id:
+    try:
+        target = resolve_channel_target(envelope, settings)
+    except ValueError:
+        logger.exception("IM 通道绑定配置有误")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "IM 通道配置有误") from None
+    if target is None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "机器人未配置 IM 通道")
 
-    secret = (settings.im_channel_webhook_secret or "").strip()
+    secret = (target.webhook_secret or "").strip()
     if secret:
         if not verify_im_signature(
             secret,
@@ -155,11 +159,6 @@ async def im_webhook(request: Request):
 
     task_id = str(uuid.uuid4())
     _idempotency.put(idem_key, task_id)
-    target = ImChannelTarget(
-        agent=settings.im_channel_agent,
-        bot_user_id=settings.im_channel_bot_id,
-        webhook_secret=secret,
-    )
     im_channel.schedule(envelope, target)
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,

@@ -8,8 +8,12 @@ Market 上的指定专家（人设 + 内嵌技能 + MCP 依赖都在 Market 侧�
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
+import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable
@@ -46,6 +50,17 @@ class ImIdentity(BaseModel):
     name: str = ""
 
 
+class ImQuotedMessage(BaseModel):
+    """触发消息引用的原消息（IM 信封可选字段）。"""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    message_id: str = Field(default="", alias="messageId")
+    seq: int = 0
+    sender_name: str = Field(default="", alias="senderName")
+    text: str = ""
+
+
 class ImEnvelope(BaseModel):
     """IM 投递的通用通道信封（见 im/apps/server/src/chat/bots.ts）。"""
 
@@ -54,6 +69,7 @@ class ImEnvelope(BaseModel):
     channel: str = ""
     event: str = ""
     text: str
+    quoted: ImQuotedMessage | None = None
     context: list[ImContextItem] = Field(default_factory=list, max_length=100)
     identity: ImIdentity = Field(default_factory=ImIdentity)
     reply: dict[str, Any] = Field(default_factory=dict)
@@ -95,6 +111,111 @@ class ImChannelTarget:
     agent: str
     bot_user_id: str
     webhook_secret: str = ""
+    app_key: str = ""
+
+
+@dataclass(frozen=True)
+class ImChannelBinding:
+    bot_id: str
+    agent: str
+    app_key: str = ""
+    webhook_secret: str = ""
+
+
+def parse_im_channel_bindings(raw: str) -> list[ImChannelBinding]:
+    """解析 IM_CHANNEL_BINDINGS：空串 -> []；非法 JSON/缺字段/重复 botId 抛 ValueError。"""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise ValueError("IM_CHANNEL_BINDINGS 不是合法 JSON") from exc
+    if not isinstance(data, list):
+        raise ValueError("IM_CHANNEL_BINDINGS 必须是 JSON 数组")
+    bindings: list[ImChannelBinding] = []
+    seen: set[str] = set()
+    for index, item in enumerate(data):
+        if not isinstance(item, dict):
+            raise ValueError(f"IM_CHANNEL_BINDINGS[{index}] 必须是对象")
+        bot_id = str(item.get("botId") or "").strip()
+        agent = str(item.get("agent") or "").strip()
+        if not bot_id or not agent:
+            raise ValueError(f"IM_CHANNEL_BINDINGS[{index}] 缺少 botId 或 agent")
+        if bot_id in seen:
+            raise ValueError(f"IM_CHANNEL_BINDINGS 中 botId 重复：{bot_id}")
+        seen.add(bot_id)
+        bindings.append(
+            ImChannelBinding(
+                bot_id=bot_id,
+                agent=agent,
+                app_key=str(item.get("appKey") or "").strip(),
+                webhook_secret=str(item.get("webhookSecret") or "").strip(),
+            )
+        )
+    return bindings
+
+
+def resolve_channel_target(envelope: ImEnvelope, settings: Any) -> ImChannelTarget | None:
+    """按配置解析机器人绑定：bindings 非空时按 botId 匹配；否则走旧单机器人配置。"""
+    bindings = parse_im_channel_bindings(getattr(settings, "im_channel_bindings", "") or "")
+    global_secret = getattr(settings, "im_channel_webhook_secret", "") or ""
+    global_app_key = getattr(settings, "im_app_key", "") or ""
+    if bindings:
+        bot_id = envelope.bot_id()
+        for binding in bindings:
+            if binding.bot_id == bot_id:
+                return ImChannelTarget(
+                    agent=binding.agent,
+                    bot_user_id=binding.bot_id,
+                    webhook_secret=binding.webhook_secret or global_secret,
+                    app_key=binding.app_key or global_app_key,
+                )
+        return None
+    legacy_bot = (getattr(settings, "im_channel_bot_id", "") or "").strip()
+    legacy_agent = (getattr(settings, "im_channel_agent", "") or "").strip()
+    if not legacy_bot or not legacy_agent or envelope.bot_id() != legacy_bot:
+        return None
+    return ImChannelTarget(
+        agent=legacy_agent,
+        bot_user_id=legacy_bot,
+        webhook_secret=global_secret,
+        app_key=global_app_key,
+    )
+
+
+# ---------------------------------------------------------------------- #
+#  按提问人限流（进程内滑动窗口；生产单 worker）
+# ---------------------------------------------------------------------- #
+
+RATE_LIMITED_TEXT = "AI 助手请求过于频繁，请约 {seconds} 秒后再试。"
+_user_rate_events: dict[str, deque[float]] = {}
+
+
+def reset_user_rate_limit() -> None:
+    _user_rate_events.clear()
+
+
+def check_user_rate_limit(
+    key: str,
+    *,
+    limit: int,
+    window_seconds: float,
+    now: float | None = None,
+) -> tuple[bool, int]:
+    """滑动窗口限流：返回 (是否允许, 建议等待秒数)；limit<=0 或 window<=0 表示关闭。"""
+    if limit <= 0 or window_seconds <= 0:
+        return True, 0
+    current = time.monotonic() if now is None else now
+    events = _user_rate_events.setdefault(key, deque())
+    cutoff = current - window_seconds
+    while events and events[0] <= cutoff:
+        events.popleft()
+    if len(events) < limit:
+        events.append(current)
+        return True, 0
+    retry = math.ceil(events[0] + window_seconds - current)
+    return False, max(1, retry)
 
 
 def _format_time(raw: str) -> str:
@@ -120,8 +241,14 @@ def build_prompt(envelope: ImEnvelope, conversation_id: str) -> str:
         "",
         "如需查询本会话或其他群的历史消息、群文件，请调用 IM 只读工具，并把上面的 conversationId 作为 conversation_id 传入。",
         "",
-        "最近消息（按时间顺序）：",
     ]
+    quoted = envelope.quoted
+    if quoted is not None and (quoted.text.strip() or quoted.sender_name.strip()):
+        lines.append("提问人引用的消息：")
+        lines.append(f"[{quoted.sender_name or '未知'} #{quoted.seq}] {quoted.text}")
+        lines.append("请结合这条被引用的消息理解提问人所说的「这条/上面这条」。")
+        lines.append("")
+    lines.append("最近消息（按时间顺序）：")
     if envelope.context:
         for item in envelope.context:
             who = (item.name or item.role or "未知").strip()
@@ -228,7 +355,19 @@ async def process_envelope(
         if sender is not None:
             await sender(conversation_id, bot_id, text)
         else:
-            await send_im_text(conversation_id, bot_id, text)
+            await send_im_text(
+                conversation_id, bot_id, text, app_key=(target.app_key or None)
+            )
+
+    requester = (envelope.identity.user_id or "").strip() or f"anon:{conversation_id}"
+    allowed, retry_after = check_user_rate_limit(
+        requester,
+        limit=settings.im_channel_user_rate_limit,
+        window_seconds=settings.im_channel_user_window_seconds,
+    )
+    if not allowed:
+        await _send(RATE_LIMITED_TEXT.format(seconds=retry_after))
+        return
 
     try:
         async with asyncio.timeout(max(1, settings.im_channel_timeout or 300)):

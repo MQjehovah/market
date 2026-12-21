@@ -112,6 +112,11 @@ class Settings(BaseSettings):
     im_channel_timeout: int = 300
     im_channel_max_concurrency: int = 3
     im_channel_reply_max_chars: int = 3500
+    # 多机器人绑定（JSON 数组）：[{"botId","agent","appKey?","webhookSecret?"}]；为空时沿用旧单绑定配置
+    im_channel_bindings: str = ""
+    # 按提问人限流：默认 10 次 / 300 秒；limit<=0 关闭
+    im_channel_user_rate_limit: int = 10
+    im_channel_user_window_seconds: int = 300
 
     # 工具沙箱
     tool_timeout_seconds: int = 15
