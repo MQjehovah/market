@@ -79,8 +79,10 @@ function uploadRequest(method, path, file, extra = {}) {
 /**
  * POST 并消费 text/event-stream（data: {json}\\n\\n）。
  * onEvent 每帧回调一次；HTTP 非 2xx 抛 ApiError（校验失败时不会开流）。
+ * options.signal（AbortSignal）中止时关闭读流并抛 AbortError，服务端随连接断开取消任务。
  */
-async function streamPost(path, data, onEvent) {
+async function streamPost(path, data, onEvent, options = {}) {
+  const signal = options.signal
   const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream' }
   const hadToken = Boolean(authState.token)
   if (hadToken) {
@@ -89,7 +91,8 @@ async function streamPost(path, data, onEvent) {
   const res = await fetch(BASE + path, {
     method: 'POST',
     headers,
-    body: JSON.stringify(data ?? {})
+    body: JSON.stringify(data ?? {}),
+    signal
   })
   if (!res.ok) {
     let body = null
@@ -107,30 +110,49 @@ async function streamPost(path, data, onEvent) {
     throw new ApiError(502, '流式响应为空')
   }
   const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buf = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    let sep
-    while ((sep = buf.indexOf('\n\n')) >= 0) {
-      const chunk = buf.slice(0, sep)
-      buf = buf.slice(sep + 2)
-      for (const rawLine of chunk.split('\n')) {
-        const line = rawLine.trim()
-        if (!line.startsWith('data:')) continue
-        const payload = line.slice(5).trim()
-        if (!payload || payload === '[DONE]') continue
-        let event
-        try {
-          event = JSON.parse(payload)
-        } catch {
-          continue
+  const onAbort = () => {
+    try {
+      reader.cancel()
+    } catch {
+      /* ignore */
+    }
+  }
+  if (signal) {
+    if (signal.aborted) {
+      onAbort()
+      const err = new DOMException('The operation was aborted.', 'AbortError')
+      throw err
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+  try {
+    const decoder = new TextDecoder()
+    let buf = ''
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      let sep
+      while ((sep = buf.indexOf('\n\n')) >= 0) {
+        const chunk = buf.slice(0, sep)
+        buf = buf.slice(sep + 2)
+        for (const rawLine of chunk.split('\n')) {
+          const line = rawLine.trim()
+          if (!line.startsWith('data:')) continue
+          const payload = line.slice(5).trim()
+          if (!payload || payload === '[DONE]') continue
+          let event
+          try {
+            event = JSON.parse(payload)
+          } catch {
+            continue
+          }
+          if (onEvent) await onEvent(event)
         }
-        if (onEvent) await onEvent(event)
       }
     }
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort)
   }
 }
 

@@ -87,9 +87,15 @@ def test_assert_egress_allowlist_only_blocks_others(monkeypatch):
 def test_egress_enforced_gate(monkeypatch):
     monkeypatch.delenv("MCP_EGRESS_ENFORCE", raising=False)
     monkeypatch.delenv("MCP_EGRESS_ALLOW_HOSTS", raising=False)
+    monkeypatch.setenv("APP_ENV", "development")
     assert egress_enforced() is False
-    # 仅配白名单不触发强制(需显式 ENFORCE)
+    # 仅配白名单不触发强制(需显式 ENFORCE 或生产默认)
     monkeypatch.setenv("MCP_EGRESS_ALLOW_HOSTS", "a.com,b.com")
     assert egress_enforced() is False
     monkeypatch.setenv("MCP_EGRESS_ENFORCE", "1")
     assert egress_enforced() is True
+    monkeypatch.setenv("MCP_EGRESS_ENFORCE", "0")
+    monkeypatch.setenv("APP_ENV", "production")
+    assert egress_enforced() is False  # 显式关闭覆盖生产默认
+    monkeypatch.delenv("MCP_EGRESS_ENFORCE", raising=False)
+    assert egress_enforced() is True  # 生产未配置 → 默认开启

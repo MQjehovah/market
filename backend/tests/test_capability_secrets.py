@@ -19,6 +19,14 @@ _ERP_ENV = {
 _ERP_ENV_KEYS = ["ERP_API_BASE_URL", "ERP_PASSWORD", "ERP_USERNAME"]
 
 
+def _personal_env(env: dict) -> dict:
+    """只看个人凭据：`MARKET_URL` / `MARKET_TOKEN` 是平台托管项，由服务端/内核注入
+    （见 `app/services/self_env.py`），不属于能力声明的配置项。"""
+    from app.services.self_env import SELF_ENV_KEYS
+
+    return {k: v for k, v in env.items() if k not in SELF_ENV_KEYS}
+
+
 def _mcp_zip(name: str, env: dict[str, str] | None = None) -> bytes:
     """构造带 connection.json env 声明（固定配置项）的 mcp 能力包（不需要真实可运行）。"""
     conn: dict = {
@@ -1037,7 +1045,7 @@ async def test_runtime_user_binding_injects_user_env_and_fail_closed(
         json={"tool": "mcp_x_get", "params": {}},
     )
     assert r.status_code == 200, r.text
-    assert captured["user_env"] == {
+    assert _personal_env(captured["user_env"]) == {
         "ERP_API_BASE_URL": "https://u-erp",
         "ERP_USERNAME": "u-name",
         "ERP_PASSWORD": "u-pass",
@@ -1049,7 +1057,14 @@ async def test_runtime_user_binding_injects_user_env_and_fail_closed(
     assert r.status_code == 200, r.text
     body = r.json()["result"]
     assert body["connected"] is True
-    assert sorted(body["secrets_injected"]) == ["ERP_API_BASE_URL", "ERP_PASSWORD", "ERP_USERNAME"]
+    from app.services.self_env import SELF_ENV_KEYS
+
+    # secrets_injected 含平台托管注入项（MARKET_URL/MARKET_TOKEN），只断言个人凭据部分
+    assert sorted(k for k in body["secrets_injected"] if k not in SELF_ENV_KEYS) == [
+        "ERP_API_BASE_URL",
+        "ERP_PASSWORD",
+        "ERP_USERNAME",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1099,7 +1114,7 @@ async def test_market_admin_user_gets_platform_fallback(
         json={"tool": "mcp_x_get", "params": {}},
     )
     assert r.status_code == 200, r.text
-    assert captured["user_env"] == {
+    assert _personal_env(captured["user_env"]) == {
         "ERP_API_BASE_URL": "https://erp.internal",
         "ERP_USERNAME": "s_platform",
         "ERP_PASSWORD": "s_platform_pw",
@@ -1183,7 +1198,7 @@ async def test_user_creds_missing_marks_403_for_admin_retry(
         json={"tool": "mcp_x_get", "params": {}},
     )
     assert r.status_code == 200, r.text
-    assert captured["user_env"] == {
+    assert _personal_env(captured["user_env"]) == {
         "ERP_API_BASE_URL": "https://erp.internal",
         "ERP_USERNAME": "s_platform",
         "ERP_PASSWORD": "s_platform_pw",
@@ -1214,7 +1229,7 @@ async def test_user_creds_missing_marks_403_for_admin_retry(
         json={"tool": "mcp_x_get", "params": {}},
     )
     assert r.status_code == 200, r.text
-    assert captured["user_env"] == {
+    assert _personal_env(captured["user_env"]) == {
         "ERP_API_BASE_URL": "https://u-erp",
         "ERP_USERNAME": "u-name",
         "ERP_PASSWORD": "u-pass",
@@ -1328,7 +1343,7 @@ async def test_user_only_binding_rejects_service_identity(
         json={"tool": "mcp_x_get", "params": {}},
     )
     assert r.status_code == 200, r.text
-    assert captured["user_env"] == {
+    assert _personal_env(captured["user_env"]) == {
         "ERP_API_BASE_URL": "https://u-erp",
         "ERP_USERNAME": "u-name",
         "ERP_PASSWORD": "u-pass",
@@ -1482,3 +1497,20 @@ async def test_personal_secrets_survive_new_capability_version(
     )
     assert r.status_code == 200, r.text
     assert r.json()["complete"] is True
+
+
+def test_legacy_user_and_service_binding_reads_as_user():
+    from types import SimpleNamespace
+
+    from app.schemas import CapabilityBase, canonical_binding
+    from app.services.capability_secrets import is_user_bound, is_user_only
+
+    assert canonical_binding("user_only") == "user"
+    assert canonical_binding("user+service") == "user&service"
+    cap = CapabilityBase(name="legacy", type="mcp", binding="user_only")
+    assert cap.binding == "user"
+    assert is_user_bound(SimpleNamespace(binding="user&service")) is True
+    assert is_user_bound(SimpleNamespace(binding="user_only")) is True
+    assert is_user_only(SimpleNamespace(binding="user_only")) is True
+    assert is_user_only(SimpleNamespace(binding="user&service")) is False
+    assert is_user_bound(SimpleNamespace(binding="not-a-binding")) is False

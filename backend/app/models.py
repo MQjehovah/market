@@ -17,13 +17,30 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy.ext.mutable import MutableDict, MutableList
+from sqlalchemy.ext.mutable import MutableDict, MutableList  # noqa: F401 — MutableList used by Role/lists
 
 from app.database import Base
 
 
 def _uuid() -> str:
     return str(uuid.uuid4())
+
+
+class Role(Base):
+    """可扩展角色：内置 admin/user + 自定义；permissions 为权限键列表。"""
+
+    __tablename__ = "roles"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(64), default="")
+    description: Mapped[str] = mapped_column(String(255), default="")
+    permissions: Mapped[list] = mapped_column(MutableList.as_mutable(JSON), default=list)
+    builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
 
 
 class User(Base):
@@ -36,13 +53,17 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(64), default="")
     work_id: Mapped[str] = mapped_column(String(64), default="", index=True)
     phone: Mapped[str] = mapped_column(String(32), default="")
-    role: Mapped[str] = mapped_column(String(16), default="user")  # admin | user
+    role: Mapped[str] = mapped_column(String(64), default="user")  # admin | user | 自定义
     organization: Mapped[str] = mapped_column(String(100), default="")  # 历史字段, 已并入 department
     team: Mapped[str] = mapped_column(String(100), default="")
     department: Mapped[str] = mapped_column(String(100), default="")  # 部门(唯一来源)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     # 企业登录时换到的个人网关密钥（Fernet 密文）。试用按这把密钥计费。
     router_key_ciphertext: Mapped[str] = mapped_column(Text, default="")
+    # 企业登录托管的 SSO id_token / refresh_token（Fernet），供工作流知识检索 OBO 换 gateway。
+    sso_id_token_ciphertext: Mapped[str] = mapped_column(Text, default="")
+    sso_refresh_ciphertext: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     capabilities: Mapped[list["Capability"]] = relationship(back_populates="author")
@@ -111,6 +132,7 @@ class Capability(Base):
     usage_count: Mapped[int] = mapped_column(Integer, default=0)
     rating_sum: Mapped[float] = mapped_column(Float, default=0.0)
     rating_count: Mapped[int] = mapped_column(Integer, default=0)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -283,14 +305,21 @@ class WorkflowExecution(Base):
         String(36), ForeignKey("capabilities.id"), index=True
     )
     state: Mapped[str] = mapped_column(String(20), default="pending", index=True)
-    # pending | running | succeeded | failed | canceled
+    # pending | running | succeeded | failed | canceled | waiting
     input_data: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
     outputs: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
     node_states: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
     error: Mapped[str] = mapped_column(Text, default="")
     conversation_id: Mapped[str] = mapped_column(String(36), default="", index=True)
     runtime: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=MutableDict)
+    # 可观测：started/finished/duration；嵌套：parent_execution_id；失败节点
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    failed_node_id: Mapped[str] = mapped_column(String(128), default="")
+    parent_execution_id: Mapped[str] = mapped_column(String(36), default="", index=True)
     created_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -425,6 +454,8 @@ class UserSecret(Base):
     scope: Mapped[str] = mapped_column(String(255), default="", index=True)
     ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
     label: Mapped[str] = mapped_column(String(128), default="")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -605,3 +636,58 @@ class TriggerRun(Base):
     created_by: Mapped[str] = mapped_column(String(36), default="", index=True)
     started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AdminAuditLog(Base):
+    """管理写操作审计：审核/用户/令牌/网关等；不存密文/token。"""
+
+    __tablename__ = "admin_audit_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    actor_user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    actor_username: Mapped[str] = mapped_column(String(100), default="")
+    action: Mapped[str] = mapped_column(String(64), default="", index=True)
+    # 如 capability.review / user.update / service_token.create / mcp_gateway.create
+    target_type: Mapped[str] = mapped_column(String(64), default="", index=True)
+    target_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    detail: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), index=True
+    )
+
+
+class OboCall(Base):
+    """OBO 全链路审计：Market→RAG（及同类下游）按用户身份代调记录。
+
+    不存 token / 密文；仅记录 subject、鉴权来源、受众、目标、成败与耗时，供排障与合规。
+    """
+
+    __tablename__ = "obo_calls"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    source: Mapped[str] = mapped_column(String(32), default="market", index=True)
+    # market | agent（本表由 market 写入时恒为 market）
+    subject_user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    subject_username: Mapped[str] = mapped_column(String(100), default="")
+    subject_work_id: Mapped[str] = mapped_column(String(64), default="")
+    auth_kind: Mapped[str] = mapped_column(String(16), default="")
+    # sso | jwt | service | none
+    token_source: Mapped[str] = mapped_column(String(32), default="")
+    # request_exchange | hosted_id | none | service_rejected
+    audience: Mapped[str] = mapped_column(String(64), default="")
+    target: Mapped[str] = mapped_column(String(128), default="", index=True)
+    # 如 rag:/api/search
+    method: Mapped[str] = mapped_column(String(16), default="POST")
+    query_preview: Mapped[str] = mapped_column(String(200), default="")
+    ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    status_code: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    hit_count: Mapped[int] = mapped_column(Integer, default=0)
+    force_retry: Mapped[bool] = mapped_column(Boolean, default=False)
+    error: Mapped[str] = mapped_column(Text, default="")
+    conversation_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    execution_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    # 工作流执行 id（knowledge 节点 OBO 关联）；非工作流路径为空
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), index=True
+    )

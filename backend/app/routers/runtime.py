@@ -33,6 +33,7 @@ from app.services.marketplace import (
     record_usage,
     resolve_capability,
 )
+from app.services.self_env import self_env_overlay
 from app.services.capabilities import to_capability_out
 from app.services.service_tokens import is_service_token, require_service_scope
 
@@ -94,9 +95,13 @@ async def instantiate(
 
 @router.post("/tools/{name}/invoke", response_model=RuntimeResult)
 async def invoke(name: str, data: RuntimeInvokeRequest, db: DbSession, user: RuntimeUser):
+    from app.services.quota import acquire_concurrency, check_user_qps
+
+    check_user_qps(user.id)
     cap = await resolve_capability(db, user, name)
     await require_runtime_access(user, cap, db)
-    result = await invoke_tool(db, user, cap, data.params)
+    with acquire_concurrency(user_id=user.id, department=user.department or ""):
+        result = await invoke_tool(db, user, cap, data.params)
     await db.commit()
     await db.refresh(cap)
     message = (
@@ -173,7 +178,11 @@ async def mcp_connect(name: str, db: DbSession, user: RuntimeUser):
     user_env: dict[str, str] = {}
     if is_user_bound(cap):
         user_env = await require_user_bound_env(db, cap, user, platform_env=platform_env)
-    bridge = MCPBridge(gateway_loader=_gateway_loader, env=platform_env)
+        # 用户级能力由市场按调用者身份拉起：补上自家地址 + 调用者令牌，
+        # 连接器才能回调 /api/runtime/*（平台托管项，非个人凭据；见 services/self_env.py）
+        user_env = {**user_env, **self_env_overlay(user)}
+    owner = f"user:{getattr(user, 'id', '') or ''}"
+    bridge = MCPBridge(gateway_loader=_gateway_loader, env=platform_env, owner_key=owner)
     try:
         info = await bridge.connect_capability(name, cap, user_env=user_env)
         await record_usage(db, user, cap, "mcp_connect", {"tools": len(bridge.tool_defs)})
@@ -233,6 +242,8 @@ async def mcp_call(
     user_env: dict[str, str] = {}
     if is_user_bound(cap):
         user_env = await require_user_bound_env(db, cap, user, platform_env=platform_env)
+        # 同 mcp_connect：用户级连接器要能回调市场（见 services/self_env.py）
+        user_env = {**user_env, **self_env_overlay(user)}
     bridge = MCPBridge(gateway_loader=_gateway_loader, env=platform_env)
     t0 = time.monotonic()
     result_status = "ok"
@@ -298,7 +309,9 @@ async def discover(db: DbSession, user: RuntimeUser):
 
 @router.get("/health")
 async def health():
-    return {"status": "ok", "service": "marketplace-core"}
+    from app.services.metrics import collect_health
+
+    return await collect_health()
 
 
 def _task_envelope(
@@ -372,27 +385,32 @@ async def run_agent_task(
     stream=true 时校验通过后才开 SSE，边跑边推思考/工具/正文。
     """
     from app.services.agent_runner import run_agent
+    from app.services.quota import acquire_concurrency, check_trial_daily, check_user_qps
     from app.services.router_key import personal_gateway_credentials, trial_unavailable_detail
 
     # 鉴权 / 能力解析 / 密钥门禁先全部做完，再决定 JSON 或 SSE（避免半开连接）
+    check_user_qps(user.id)
+    check_trial_daily(user.id)
     cap = await _resolve_runnable_agent(db, user, name)
     credentials = personal_gateway_credentials(user)
     if credentials is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, trial_unavailable_detail(user))
 
     task_id = str(uuid.uuid4())
+    cap_name, cap_version = cap.name, cap.version
 
     if not stream:
-        result = await run_agent(db, user, cap, data.task, credentials=credentials)
+        with acquire_concurrency(user_id=user.id, department=user.department or ""):
+            result = await run_agent(db, user, cap, data.task, credentials=credentials)
         await db.refresh(cap)
         dumped = _task_envelope(
             task_id=task_id,
-            agent=cap.name,
-            version=cap.version,
+            agent=cap_name,
+            version=cap_version,
             result=result,
             include_trace=include_trace,
         )
-        return _result(cap, "agent_task", f"Agent「{cap.name}」任务完成（{dumped['mode']}）", dumped)
+        return _result(cap, "agent_task", f"Agent「{cap_name}」任务完成（{dumped['mode']}）", dumped)
 
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
@@ -409,15 +427,25 @@ async def run_agent_task(
                 credentials=credentials,
                 on_event=on_event,
             )
-            await db.refresh(cap)
+            try:
+                await db.refresh(cap)
+            except Exception:  # noqa: BLE001 — 流式响应期间会话可能已由依赖释放
+                pass
             dumped = _task_envelope(
                 task_id=task_id,
-                agent=cap.name,
-                version=cap.version,
+                agent=cap_name,
+                version=cap_version,
                 result=result,
                 include_trace=include_trace,
             )
             await queue.put({"type": "done", "result": dumped})
+        except asyncio.CancelledError:
+            # 客户端 Abort / 断开 → StreamingResponse finally 取消本任务
+            try:
+                await queue.put({"type": "canceled"})
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         except HTTPException as exc:
             detail = exc.detail
             err = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
@@ -435,8 +463,8 @@ async def run_agent_task(
                 {
                     "type": "start",
                     "task_id": task_id,
-                    "agent": cap.name,
-                    "version": cap.version,
+                    "agent": cap_name,
+                    "version": cap_version,
                 }
             )
             while True:

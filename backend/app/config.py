@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     # 数据库
     database_url: str = "sqlite+aiosqlite:///./data/marketplace.db"
 
+    # Redis（可选）：配置后网关限流/熔断跨 worker 共享；空则进程内回退
+    redis_url: str = ""
+
     # 能力包存储
     artifact_storage: str = "local"  # local | minio
     artifact_dir: str = "./data/artifacts"
@@ -49,9 +52,28 @@ class Settings(BaseSettings):
     mcp_gateway_circuit_cooldown_seconds: int = 60
     # /stream 单请求（JSON-RPC）转发超时秒数；<=0 关闭，/sse 长连接不受此限
     mcp_gateway_request_timeout: float = 60.0
+    # 传给用户级（binding=user/user_only）连接器的自家地址：连接器子进程与市场同宿主，
+    # 默认回环即可；容器/反代部署时覆盖 MARKET_SELF_URL。
+    market_self_url: str = "http://127.0.0.1:8093"
 
-    # 用户业务密钥托管：Fernet 密钥；留空则由 JWT_SECRET 派生（生产建议单独配置）
+    # 用户业务密钥托管：Fernet 密钥；开发留空可由 JWT_SECRET 派生；生产必须单独配置
     secret_vault_key: str = ""
+    # 轮换：旧密钥（仍可解密历史密文）；新写入一律用 secret_vault_key
+    secret_vault_key_previous: str = ""
+
+    # 数据保留（天）；<=0 表示不自动清理该表
+    retention_usage_days: int = 90
+    retention_obo_days: int = 90
+    retention_gateway_calls_days: int = 60
+    retention_admin_audit_days: int = 180
+    retention_workflow_exec_days: int = 90
+    retention_soft_delete_purge_days: int = 30
+
+    # 配额（0=不限制）：用户 QPS / 用户并发 / 部门并发 / 试用日额度
+    quota_user_qps: int = 0
+    quota_user_concurrent: int = 0
+    quota_dept_concurrent: int = 0
+    quota_trial_daily: int = 0
 
     # 种子数据
     seed_admin_username: str = "admin"
@@ -104,7 +126,7 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-flash"
     router_admin_url: str = "https://ai.xzrobot.com/router"
     router_base_url: str = "https://ai.xzrobot.com/router/v1"
-    agent_max_iterations: int = 100
+    agent_max_iterations: int = 20
 
     # runtime 调用授权：只有这些角色可以调用/执行能力（工具调用、Agent 任务、技能激活、
     # MCP 安装、工作流执行、A2A 委派）。默认仅管理员，可配成 "admin,user" 等。
@@ -168,12 +190,17 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    from app.core.env_guard import is_production
+
     settings = Settings()
     # 启动即校验:生产环境缺失或仍为弱值则抛错,开发环境告警放行。
     require_secret("JWT_SECRET", settings.jwt_secret)
     require_secret("SEED_ADMIN_PASSWORD", settings.seed_admin_password)
     require_secret("SEED_PUBLISHER_PASSWORD", settings.seed_publisher_password)
     require_secret("SEED_USER_PASSWORD", settings.seed_user_password)
+    # 生产禁止用 JWT_SECRET 派生保险箱密钥（密钥轮换/职责分离）
+    if is_production():
+        require_secret("SECRET_VAULT_KEY", settings.secret_vault_key)
     # 确保数据目录存在
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.artifact_path.mkdir(parents=True, exist_ok=True)

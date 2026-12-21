@@ -199,6 +199,13 @@ onUnmounted(() => {
         >
           服务令牌
         </router-link>
+        <router-link
+          to="/admin/runs"
+          class="nav-item"
+          :class="{ active: adminSection === 'runs' }"
+        >
+          工作流运行
+        </router-link>
       </div>
     </div>
 

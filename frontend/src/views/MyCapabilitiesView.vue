@@ -565,7 +565,7 @@ onMounted(() => {
                 <template v-if="cap.has_draft">
                   <router-link v-if="editPath(cap)" :to="editPath(cap)" class="op-link">在线编辑</router-link>
                   <button
-                    v-if="ownedTodoBucket(cap) === 'missing_package'"
+                    v-if="ownedTodoBucket(cap) === 'missing_package' && !editPath(cap)"
                     class="op-link"
                     type="button"
                     @click="goEditPackage(cap)"
@@ -580,7 +580,7 @@ onMounted(() => {
                 <template v-else-if="cap.owned && ['draft', 'returned', 'rejected'].includes(cap.status)">
                   <router-link v-if="editPath(cap)" :to="editPath(cap)" class="op-link">在线编辑</router-link>
                   <button
-                    v-if="ownedTodoBucket(cap) === 'missing_package'"
+                    v-if="ownedTodoBucket(cap) === 'missing_package' && !editPath(cap)"
                     class="op-link"
                     type="button"
                     @click="goEditPackage(cap)"

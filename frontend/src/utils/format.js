@@ -129,14 +129,14 @@ export const KIND_HINTS = {
 
 /** 技术细节（面向作者/开发者；消费者面默认不展示） */
 export const KIND_TECH = {
-  skill: 'skill.json + SKILL.md（frontmatter: name/description，可选 license/compatibility/metadata/allowed-tools）',
+  skill: 'SKILL.md（frontmatter name 为小写英文，标题用中文；skill.json 可选）',
   mcp: 'server.json（标准，MCP Registry）或 mcp.json + connection.json + tools.json + security.json',
   tool: 'tool.json + schema.json + implementation/tool.py（云端沙箱执行）',
   rule: 'rule.json + RULE.mdc（alwaysApply / globs）',
   command: 'command.json + COMMAND.md',
   hook: 'hook.json + hooks.json（可选 scripts/）',
-  agent: 'agent.json + PROMPT.md（可含 TEAM.md、skills/、mcp/）',
-  workflow: 'workflow.json（nodes/edges 引用已上架能力；云端执行）',
+  agent: 'plugin.json（提示词写在 agents/名称.md，可含 TEAM.md）',
+  workflow: '在编排画布里编辑，保存后生成 workflow.json',
   plugin: 'plugin.json 或 .cursor-plugin/plugin.json + skills/ rules/ commands/ hooks/ mcp.json'
 }
 
@@ -154,6 +154,13 @@ export const REMOTE_WHERE_HINTS = {
   agent: '加入后可在零号员工中使用；详情页可先试用。',
   workflow: '加入后由平台执行，可查看运行结果。',
   plugin: '加入后其中能力按权限生效，无需本地安装。'
+}
+
+/** 卡片简介：有作者说明就用说明，否则用该类型的用法一句，避免「暂无描述」 */
+export function cardBlurb(cap) {
+  const text = plainExcerpt(cap?.description)
+  if (text) return text
+  return kindHintFor(cap)?.where || '作者还没写简介'
 }
 
 /** 按能力类型与分发方式取用法提示；remote 时 where 换成云端说明 */
@@ -323,13 +330,83 @@ export function reviewChecklistFor(cap) {
   })
 }
 
-/** 校验失败时不能通过上架；空报告不算失败（编排等可能没有报告） */
+/** 校验失败时不能通过上架；空报告不算失败（还没写过报告的旧编排）。
+ *  连接器模板地址 example.invalid 只记警告，但提交和上架都要拦住。 */
 export function reviewBlockReason(cap) {
   const vr = validationReportOf(cap)
   if (!vr) return ''
   const errors = (vr.errors || []).map(String).filter(Boolean)
   if (vr.ok === false || errors.length) return errors[0] || '校验未通过，不能上架'
-  return ''
+  const warnings = (vr.warnings || []).map(String)
+  const placeholder = warnings.find((item) => item.includes('example.invalid') || item.includes('仍是示例'))
+  return placeholder || ''
+}
+
+const WORKFLOW_NODE_LABELS = {
+  start: '开始',
+  end: '结束',
+  answer: '回复',
+  llm: 'LLM',
+  agent: 'Agent',
+  tool: '编排函数',
+  skill: '技能',
+  mcp: '连接器',
+  workflow: '编排',
+  approval: '审批',
+  'human-approval': '审批',
+  http: 'HTTP',
+  'http-request': 'HTTP',
+  code: '代码',
+  'if-else': '条件',
+  if_else: '条件',
+  'knowledge-retrieval': '知识检索',
+  knowledge_retrieval: '知识检索'
+}
+
+/** 编排提交前的画布检查。文案与后端 workflow_publish_issues 一致。单个节点可以没有连线。 */
+export function workflowSubmitIssue(nodes, edges) {
+  const list = (Array.isArray(nodes) ? nodes : []).filter((node) => node && node.id)
+  if (!list.length) return '画布还没有节点。加上节点并连线后再提交审核。'
+  if (list.length < 2) return ''
+  const parent = new Map(list.map((node) => [node.id, node.id]))
+  const find = (id) => {
+    let root = id
+    while (parent.get(root) !== root) root = parent.get(root)
+    let cursor = id
+    while (parent.get(cursor) !== root) {
+      const next = parent.get(cursor)
+      parent.set(cursor, root)
+      cursor = next
+    }
+    return root
+  }
+  const union = (left, right) => {
+    const a = find(left)
+    const b = find(right)
+    if (a !== b) parent.set(b, a)
+  }
+  for (const edge of edges || []) {
+    if (parent.has(edge?.from) && parent.has(edge?.to)) union(edge.from, edge.to)
+  }
+  const groups = new Map()
+  for (const node of list) {
+    const root = find(node.id)
+    if (!groups.has(root)) groups.set(root, [])
+    groups.get(root).push(node)
+  }
+  if (groups.size <= 1) return ''
+  const sizes = [...groups.values()]
+  const largest = Math.max(...sizes.map((group) => group.length))
+  const leaders = sizes.filter((group) => group.length === largest)
+  const loose = leaders.length > 1 ? list : sizes.filter((group) => group.length < largest).flat()
+  const looseIds = new Set(loose.map((node) => node.id))
+  const labels = []
+  for (const node of list) {
+    if (!looseIds.has(node.id)) continue
+    const label = WORKFLOW_NODE_LABELS[node.type] || node.type || node.id
+    if (!labels.includes(label)) labels.push(label)
+  }
+  return `这些节点还没有连成一条流程：${labels.join('、') || '节点'}。连好后再提交审核。`
 }
 
 function validationReportOf(cap) {
@@ -401,8 +478,148 @@ export const PACKAGE_HINTS = {
   rule: 'rule.json + RULE.mdc（frontmatter：alwaysApply / globs）',
   command: 'command.json + COMMAND.md',
   hook: 'hook.json + hooks.json（可选 scripts/）',
-  workflow: 'workflow.json（nodes/edges 引用已上架能力；与 TEAM.md 平行，不进 Agent 目录）',
+  workflow: '在编排画布里保存，不必手写 workflow.json',
   plugin: 'plugin.json 或 .cursor-plugin/plugin.json + skills/ rules/ commands/ hooks/ mcp.json（拆包子能力；浏览默认隐藏子项）'
+}
+
+const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const MCP_NAME_RE = /^[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)?$/
+
+/** 文件页一键模板。只覆盖有固定必需文件、且用户会从空包开始的类型。 */
+export const PACKAGE_TEMPLATE_LABELS = {
+  skill: '技能模板',
+  agent: '专家模板',
+  mcp: '连接器模板',
+  tool: '函数模板'
+}
+
+export function fileEditorLead(type) {
+  const leads = {
+    skill: '点「技能模板」生成 SKILL.md。name 必须是小写英文，标题用中文。然后点保存，一次写入能力包。',
+    agent: '点「专家模板」生成 plugin.json 和提示词，再点保存写入能力包。',
+    mcp: '点「连接器模板」生成 server.json。name 是小写命名空间，title 用中文。把地址换成真实服务后点保存。',
+    tool: '点「函数模板」一次生成 tool.json、schema.json 和 implementation/tool.py，再点保存。不要逐个上传，整包不齐会被拒绝。'
+  }
+  return leads[type] || '新增或上传文件后点「保存」，一次写入能力包。'
+}
+
+function asciiSlug(raw) {
+  return String(raw || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-')
+}
+
+function looseIdent(raw, fallback) {
+  const trimmed = String(raw || '').trim()
+  const cleaned = trimmed.replace(/[^\p{L}\p{N}_.\-]/gu, '')
+  if (cleaned && cleaned !== '.' && cleaned !== '..') {
+    return { id: cleaned, rewritten: cleaned !== trimmed }
+  }
+  return { id: fallback, rewritten: true }
+}
+
+function identSuffix(seed) {
+  return String(seed || '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)
+}
+
+/** 按包校验规则生成可保存的标识。纯中文技能名收成 skill-<seed>，避免每份都叫 skill。 */
+export function packageIdent(raw, kind, seed = '') {
+  const trimmed = String(raw || '').trim()
+  const suffix = identSuffix(seed)
+  if (kind === 'skill') {
+    if (SKILL_NAME_RE.test(trimmed)) return { id: trimmed, rewritten: false }
+    const slug = asciiSlug(trimmed)
+    return { id: slug || (suffix ? `skill-${suffix}` : 'skill'), rewritten: true }
+  }
+  if (kind === 'mcp') {
+    if (MCP_NAME_RE.test(trimmed)) return { id: trimmed, rewritten: false }
+    const slug = asciiSlug(trimmed)
+    return { id: slug ? `local.${slug}` : (suffix ? `local.connector-${suffix}` : 'local.connector'), rewritten: true }
+  }
+  if (kind === 'tool') return looseIdent(trimmed, 'tool')
+  if (kind === 'agent') return looseIdent(trimmed, 'agent')
+  return { id: trimmed || 'item', rewritten: false }
+}
+
+function oneLine(value, fallback) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim()
+  return text || fallback
+}
+
+function jsonText(value) {
+  return `${JSON.stringify(value, null, 2)}\n`
+}
+
+/** 本地模板，点保存才写入能力包。返回 null 表示该类型没有一键模板。 */
+export function buildPackageScaffold(type, { name = '', displayName = '', seed = '' } = {}) {
+  const label = PACKAGE_TEMPLATE_LABELS[type]
+  if (!label) return null
+  const title = oneLine(displayName || name, '未命名')
+  const ident = packageIdent(name || displayName, type, seed)
+  const id = ident.id
+  const pending = '已生成模板，还没写入能力包。确认后点「保存」。'
+  if (type === 'skill') {
+    const rewrite = ident.rewritten
+      ? `SKILL.md 的 name 写成了 ${id}（必须是小写英文），标题仍是「${title}」。`
+      : ''
+    return {
+      active: 'SKILL.md',
+      notice: `${rewrite}${pending}`,
+      files: [
+        ['SKILL.md', `---\nname: ${id}\ndescription: 一句话说明本技能做什么、何时使用。\n---\n\n# ${title}\n\n## 何时使用\n\n（触发场景）\n\n## 步骤\n\n1. ...\n\n## 说明\n\n详见 \`references/\`。\n`],
+        ['references/README.md', '# 参考资料\n\n把背景知识、规范、示例等放在 references/ 下（可含子目录），供模型按需读取。\n'],
+        ['scripts/.gitkeep', ''],
+        ['assets/.gitkeep', '']
+      ]
+    }
+  }
+  if (type === 'agent') {
+    const rewrite = ident.rewritten ? `plugin.json 的 name 写成了 ${id}。` : ''
+    return {
+      active: 'plugin.json',
+      notice: `${rewrite}${pending}`,
+      files: [
+        ['plugin.json', jsonText({ name: id, description: title, version: '0.1.0' })],
+        [`agents/${id}.md`, `# ${title}\n\n你负责：一句话写清这个专家做什么。\n`]
+      ]
+    }
+  }
+  if (type === 'mcp') {
+    const rewrite = ident.rewritten
+      ? `server.json 的 name 写成了 ${id}（必须是小写命名空间），title 仍是「${title}」。把 url 换成真实地址。`
+      : '把 server.json 里的 url 换成真实地址。'
+    return {
+      active: 'server.json',
+      notice: `${rewrite}${pending}`,
+      files: [
+        ['server.json', jsonText({
+          name: id,
+          title,
+          description: '一句话说明连到哪个系统、能查什么。',
+          version: '0.1.0',
+          remotes: [{ type: 'streamable-http', url: 'https://example.invalid/mcp' }]
+        })]
+      ]
+    }
+  }
+  const rewrite = ident.rewritten ? `tool.json 的 name 写成了 ${id}。` : ''
+  return {
+    active: 'tool.json',
+    notice: `${rewrite}${pending}`,
+    files: [
+      ['tool.json', jsonText({ name: id, description: title, version: '0.1.0' })],
+      ['schema.json', jsonText({
+        type: 'object',
+        properties: { text: { type: 'string', description: '输入' } },
+        required: ['text']
+      })],
+      ['implementation/tool.py', 'def run(params):\n    """编排节点入口。"""\n    return {"ok": True, "echo": params.get("text")}\n']
+    ]
+  }
 }
 
 /** 角色展示 */

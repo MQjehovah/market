@@ -23,7 +23,7 @@ async def resolve_capability(
     version = version or ref_ver
     stmt = select(Capability).options(
         selectinload(Capability.artifacts), joinedload(Capability.author)
-    ).where(Capability.name == name)
+    ).where(Capability.name == name, Capability.deleted_at.is_(None))
     if version:
         stmt = stmt.where(Capability.version == version)
     caps = (await db.scalars(stmt)).all()
@@ -53,15 +53,17 @@ async def record_usage(
     duration_ms: int = 0,
     conversation_id: str = "",
     source: str = "platform",
+    bump_count: bool = True,
 ) -> None:
     if cap.status not in ("published", "deprecated", "reviewing"):
         raise HTTPException(status.HTTP_409_CONFLICT, f"能力 {cap.name} 当前状态不可使用")
-    # 原子递增，避免并发读改写
-    await db.execute(
-        update(Capability)
-        .where(Capability.id == cap.id)
-        .values(usage_count=Capability.usage_count + 1)
-    )
+    # 原子递增，避免并发读改写；终态补记（phase=end）可关 bump 防双计
+    if bump_count:
+        await db.execute(
+            update(Capability)
+            .where(Capability.id == cap.id)
+            .values(usage_count=Capability.usage_count + 1)
+        )
     db.add(
         UsageEvent(
             user_id=user.id,
@@ -253,21 +255,26 @@ async def _resolve_manifest(
     user: User | None,
     manifest: list[dict[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """按依赖清单解析工具/技能/MCP 的最新或锁定版本（动态绑定的运行时组装）。"""
+    """按依赖清单解析工具/技能/MCP 的最新或锁定版本（动态绑定的运行时组装）。
+
+    按名解析（resolve_capability），避免全库 get_visible_capabilities 扫描。
+    """
     runtime: dict[str, list[dict[str, Any]]] = {"tools": [], "skills": [], "mcps": []}
 
-    visible = await get_visible_capabilities(db, user)
     for dep in manifest:
-        matches = [
-            c
-            for c in visible
-            if c.name == dep.get("name")
-            and c.type == dep.get("type")
-            and c.status in ("published", "deprecated")
-        ]
-        if not matches:
+        name = (dep or {}).get("name")
+        if not name:
             continue
-        dep_cap = max(matches, key=lambda c: parse_semver(c.version))
+        want_type = (dep or {}).get("type")
+        version = (dep or {}).get("version") or None
+        try:
+            dep_cap = await resolve_capability(db, user, name, version)
+        except HTTPException:
+            continue
+        if want_type and dep_cap.type != want_type:
+            continue
+        if dep_cap.status not in ("published", "deprecated"):
+            continue
         item: dict[str, Any] = {"name": dep_cap.name, "version": dep_cap.version}
         if dep_cap.type == "tool":
             item["schema"] = dep_cap.input_schema or {}

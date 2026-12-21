@@ -20,8 +20,9 @@ logger = logging.getLogger("market.mcp_gateway.admin")
 
 
 def _require_admin(user) -> None:
-    if user.role != "admin":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅管理员可管理 MCP 网关")
+    from app.permissions import require_permission
+
+    require_permission(user, "admin.gateway")
 
 
 async def _validate_capability_binding(
@@ -80,6 +81,15 @@ async def create_server(data: MCPGatewayServerIn, db: DbSession, user: CurrentUs
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="mcp_gateway.create",
+        target_type="mcp_gateway_server",
+        target_id=row.id,
+        detail={"name": row.name, "transport": row.transport, "enabled": row.enabled},
+    )
     return row
 
 
@@ -113,6 +123,15 @@ async def update_server(
     row.enabled = data.enabled
     await db.commit()
     await db.refresh(row)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="mcp_gateway.update",
+        target_type="mcp_gateway_server",
+        target_id=row.id,
+        detail={"name": row.name, "transport": row.transport, "enabled": row.enabled},
+    )
     return row
 
 
@@ -122,9 +141,19 @@ async def delete_server(server_id: str, db: DbSession, user: CurrentUser):
     row = await db.get(MCPGatewayServer, server_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "网关服务不存在")
+    name = row.name
     await db.delete(row)
     await db.commit()
-    return MessageOut(message=f"已删除网关服务 {row.name}")
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="mcp_gateway.delete",
+        target_type="mcp_gateway_server",
+        target_id=server_id,
+        detail={"name": name},
+    )
+    return MessageOut(message=f"已删除网关服务 {name}")
 
 
 @router.post("/servers/{server_id}/test", response_model=MCPGatewayTestOut)

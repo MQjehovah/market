@@ -44,19 +44,35 @@ CapabilityType = Literal[
 ]
 VISIBILITY_LEVELS = ("private", "team", "internal", "public")
 STATUS_LEVELS = ("draft", "reviewing", "published", "deprecated", "archived", "rejected", "returned")
-ROLES = ("admin", "user")
+ROLES = ("admin", "user")  # 内置；自定义角色存 roles 表，写入时校验
+
+
+def canonical_binding(value: Any) -> str:
+    """执行身份三档：service 仅平台 / user 仅用户 / user&service 用户优先、平台兜底。
+
+    兼容历史值：``user_only`` -> ``user``；``user+service`` -> ``user&service``。
+    """
+    raw = str(value or "service").strip()
+    if raw in ("user+service",):
+        return "user&service"
+    if raw == "user_only":
+        return "user"
+    if raw in ("user", "service", "user&service"):
+        return raw
+    return "service"
 
 
 def _normalize_role(value: Any) -> Any:
     """历史 ``publisher`` 角色并入 ``user``（发布者角色已取消，所有登录用户均可发布）。"""
     if value is None:
         return value
-    if str(value).strip().lower() == "publisher":
+    text = str(value).strip()
+    if text.lower() == "publisher":
         return "user"
-    return value
+    return text
 
 
-AdminRole = Annotated[Literal["admin", "user"], BeforeValidator(_normalize_role)]
+AdminRole = Annotated[str, BeforeValidator(_normalize_role)]
 
 
 class UserLogin(BaseModel):
@@ -89,7 +105,7 @@ class UserAdminCreate(BaseModel):
     phone: str = Field(default="", max_length=32)
     team: str = Field(default="", max_length=100)
     department: str = Field(default="", max_length=100)
-    role: AdminRole = "user"
+    role: AdminRole = Field(default="user", max_length=64)
 
 
 class UserAdminUpdate(BaseModel):
@@ -101,8 +117,31 @@ class UserAdminUpdate(BaseModel):
     phone: str | None = Field(default=None, max_length=32)
     team: str | None = Field(default=None, max_length=100)
     department: str | None = Field(default=None, max_length=100)
-    role: AdminRole | None = None
+    role: AdminRole | None = Field(default=None, max_length=64)
     is_active: bool | None = None
+
+
+class RoleOut(BaseModel):
+    name: str
+    label: str = ""
+    description: str = ""
+    permissions: list[str] = Field(default_factory=list)
+    builtin: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class RoleCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z][\w.\-]{0,63}$")
+    label: str = Field(default="", max_length=64)
+    description: str = Field(default="", max_length=255)
+    permissions: list[str] = Field(default_factory=list)
+
+
+class RoleUpdate(BaseModel):
+    label: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=255)
+    permissions: list[str] | None = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -134,6 +173,11 @@ class CapabilityBase(BaseModel):
     binding: Literal["user", "service", "user&service"] = "service"
     risk_default: Literal["read", "write", "destructive"] = "read"
     data_domain: str = Field(default="", max_length=64)
+
+    @field_validator("binding", mode="before")
+    @classmethod
+    def normalize_binding(cls, value: Any) -> str:
+        return canonical_binding(value)
 
     @field_validator("version")
     @classmethod
@@ -808,8 +852,15 @@ class WorkflowExecutionOut(BaseModel):
     outputs: dict[str, Any]
     node_outputs: dict[str, Any] = Field(default_factory=dict)
     node_states: dict[str, Any]
+    node_metrics: dict[str, Any] = Field(default_factory=dict)
+    timeline: list[dict[str, Any]] = Field(default_factory=list)
     pending: list[dict[str, Any]] = Field(default_factory=list)
     error: str = ""
+    duration_ms: int = 0
+    failed_node_id: str = ""
+    parent_execution_id: str = ""
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
     created_by: str
     created_at: datetime
     updated_at: datetime

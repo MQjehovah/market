@@ -169,7 +169,11 @@ def declared_env_keys(cap) -> list[str]:
 
     与 dashboard 投影（services/dashboard_consume.py）的口径保持一致，便于前端提示。
     binding=user/user&service 时，个人凭据键即本清单（配置项固定，平台/个人只是值来源不同）。
+
+    `MARKET_URL` / `MARKET_TOKEN` 是平台托管项（内核/市场按调用者注入，见 services/self_env.py），
+    不是个人凭据：留着会把「平台替我注入」误判成「用户必须先填」，用户级能力直接被 403。
     """
+    from app.services.self_env import is_reserved_env_key
     schema = getattr(cap, "input_schema", None) or {}
     keys: list[str] = required_env_keys(cap)
     keys.extend(optional_env_keys(cap))
@@ -194,7 +198,7 @@ def declared_env_keys(cap) -> list[str]:
             logger.debug(
                 "declared_env 读取能力包失败 cap=%s: %s", getattr(cap, "name", "?"), exc
             )
-    return sorted(dict.fromkeys(keys))
+    return sorted(k for k in dict.fromkeys(keys) if not is_reserved_env_key(k))
 
 
 # 「个人凭据缺失」机器可读标记（响应头）：前端据此引导用户配置个人凭据。
@@ -383,7 +387,9 @@ def select_method_env(cap, env: dict[str, str]) -> tuple[dict[str, str], list[st
 
 def is_user_bound(cap) -> bool:
     """能力是否按提问者身份执行（binding=user / user&service）；默认 service（平台身份）。"""
-    return (getattr(cap, "binding", None) or "service") in ("user", "user&service")
+    from app.schemas import canonical_binding
+
+    return canonical_binding(getattr(cap, "binding", None)) in ("user", "user&service")
 
 
 def is_user_only(cap) -> bool:
@@ -392,7 +398,9 @@ def is_user_only(cap) -> bool:
     平台身份（服务令牌：管理员兜底重试/系统任务）一律拒绝；缺个人凭据也不发
     管理员重试标记（无平台可兜底）。
     """
-    return (getattr(cap, "binding", None) or "service") == "user"
+    from app.schemas import canonical_binding
+
+    return canonical_binding(getattr(cap, "binding", None)) == "user"
 
 
 def is_service_identity(user) -> bool:

@@ -1,14 +1,15 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { api } from '../api'
-import { formatSize } from '../utils/format'
+import { buildPackageScaffold, fileEditorLead, formatSize, PACKAGE_TEMPLATE_LABELS } from '../utils/format'
 import CodeEditor from './CodeEditor.vue'
 
 const props = defineProps({
   capabilityId: { type: String, required: true },
   canEdit: { type: Boolean, default: false },
   type: { type: String, default: '' },
-  name: { type: String, default: '' }
+  name: { type: String, default: '' },
+  displayName: { type: String, default: '' }
 })
 const emit = defineEmits(['saved'])
 
@@ -29,9 +30,11 @@ const artifactSize = ref(0)
 const collapsed = ref(new Set())
 const renaming = ref(false)
 const renameValue = ref('')
+const dialog = ref(null)
 
 const visibleEntries = computed(() => entries.value.filter((e) => !e.deleted))
-const isSkill = computed(() => props.type === 'skill')
+const templateLabel = computed(() => PACKAGE_TEMPLATE_LABELS[props.type] || '')
+const editorLead = computed(() => fileEditorLead(props.type))
 const activeEntry = computed(() => visibleEntries.value.find((e) => e.path === activePath.value) || null)
 
 const treeRows = computed(() => {
@@ -236,19 +239,26 @@ function removeActive() {
   activePath.value = pickDefault(visibleEntries.value)
 }
 
-function scaffoldSkill() {
+function applyScaffold() {
   error.value = ''
-  const nm = (props.name || 'skill').trim()
-  const targets = [
-    ['SKILL.md', `---\nname: ${nm}\ndescription: 一句话说明本技能做什么、何时使用。\n---\n\n# ${nm}\n\n## 何时使用\n\n（触发场景）\n\n## 步骤\n\n1. ...\n\n## 说明\n\n详见 \`references/\`。\n`],
-    ['references/README.md', '# 参考资料\n\n把背景知识、规范、示例等放在 references/ 下（可含子目录），供模型按需读取。\n'],
-    ['scripts/.gitkeep', ''],
-    ['assets/.gitkeep', '']
-  ]
-  for (const [p, c] of targets) {
-    if (!visibleEntries.value.some((e) => e.path === p)) pushEntry(p, c)
+  const built = buildPackageScaffold(props.type, {
+    name: props.name,
+    displayName: props.displayName,
+    seed: props.capabilityId
+  })
+  if (!built) return
+  let added = 0
+  for (const [path, content] of built.files) {
+    if (visibleEntries.value.some((e) => e.path === path)) continue
+    pushEntry(path, content)
+    added += 1
   }
-  activePath.value = 'SKILL.md'
+  if (built.active && visibleEntries.value.some((e) => e.path === built.active)) {
+    activePath.value = built.active
+  }
+  notice.value = added
+    ? built.notice
+    : '模板文件已经在了。改完内容后点「保存」。'
 }
 
 async function save() {
@@ -263,14 +273,40 @@ async function save() {
       files,
       deleted: deleted.value
     })
-    notice.value = '已保存到能力包'
     await load()
+    notice.value = '已保存到能力包'
     emit('saved')
   } catch (e) {
-    error.value = e.message
+    showFailure('保存失败', e.message)
   } finally {
     saving.value = false
   }
+}
+
+function explainFailure(message) {
+  const msg = message || '上传失败'
+  if (msg.includes('SKILL.md name') || msg.includes('须为小写字母')) {
+    return `${msg}\n\n这次没有写入能力包。打开 SKILL.md，把 frontmatter 里的 name 改成小写英文（例如 ticket-triage）。# 标题可以继续用中文。`
+  }
+  if (msg.includes('server.json name') || msg.includes('MCP 命名空间')) {
+    return `${msg}\n\n这次没有写入能力包。打开 server.json，把 name 改成小写命名空间（例如 local.tickets），中文写在 title。`
+  }
+  if (msg.includes('缺少必需文件') || msg.includes('缺少 server.json')) {
+    const tip = templateLabel.value
+      ? `点「${templateLabel.value}」生成必需文件，再点「保存」。`
+      : '请补齐缺少的文件后点「保存」。'
+    const single = props.type === 'tool'
+      ? '不要逐个上传，整包不齐会被拒绝。'
+      : ''
+    return `${msg}\n\n这次文件没有写入能力包。${tip}${single}`
+  }
+  return msg
+}
+
+function showFailure(title, message) {
+  const text = explainFailure(message)
+  error.value = text
+  dialog.value = { title, body: text }
 }
 
 function pickFiles() {
@@ -293,25 +329,32 @@ async function uploadFiles(fileList, { useRelative = false } = {}) {
     try {
       await api.upload(`/publish/capabilities/${props.capabilityId}/package/file`, file, { path: target })
       ok += 1
-    } catch {
+    } catch (e) {
       fail += 1
+      error.value = e?.message || '上传失败'
     }
   }
   saving.value = false
-  notice.value = `已上传 ${ok} 个文件${fail ? `，失败 ${fail}` : ''}`
+  if (fail) {
+    showFailure(ok ? '部分文件上传失败' : '上传失败', error.value)
+    notice.value = ok ? `已上传 ${ok} 个文件，失败 ${fail}` : ''
+  } else {
+    notice.value = `已上传 ${ok} 个文件`
+  }
   uploadBase.value = ''
   await load()
   emit('saved')
 }
 
 async function onFileUpload(event) {
-  const files = event.target.files
+  // FileList 跟输入框绑定，先拷成数组再清空，否则 value='' 会把待上传文件清掉。
+  const files = Array.from(event.target.files || [])
   event.target.value = ''
   await uploadFiles(files)
 }
 
 async function onFolderUpload(event) {
-  const files = event.target.files
+  const files = Array.from(event.target.files || [])
   event.target.value = ''
   await uploadFiles(files, { useRelative: true })
 }
@@ -323,6 +366,15 @@ watch(() => props.capabilityId, load, { immediate: true })
   <div class="pkg-editor">
     <div v-if="error" class="alert alert-error mb-12">{{ error }}</div>
     <div v-if="notice" class="alert alert-success mb-12">{{ notice }}</div>
+    <div v-if="dialog" class="fail-mask" @click.self="dialog = null">
+      <div class="fail-dialog panel" role="alertdialog" aria-modal="true">
+        <h3>{{ dialog.title }}</h3>
+        <p class="fail-body">{{ dialog.body }}</p>
+        <div class="fail-foot">
+          <button class="btn btn-primary" type="button" @click="dialog = null">知道了</button>
+        </div>
+      </div>
+    </div>
 
     <div class="pkg-toolbar">
       <div class="files-meta">
@@ -355,7 +407,7 @@ watch(() => props.capabilityId, load, { immediate: true })
             <button class="btn btn-sm" type="button" :disabled="saving" @click="pickFiles">上传文件</button>
             <button class="btn btn-sm" type="button" :disabled="saving" @click="pickFolder">上传文件夹</button>
           </div>
-          <button v-if="isSkill" class="btn btn-sm" type="button" :disabled="saving" @click="scaffoldSkill">技能模板</button>
+          <button v-if="templateLabel" class="btn btn-sm" type="button" :disabled="saving" @click="applyScaffold">{{ templateLabel }}</button>
           <input ref="fileInput" type="file" multiple style="display: none" @change="onFileUpload" />
           <input ref="folderInput" type="file" webkitdirectory directory multiple style="display: none" @change="onFolderUpload" />
           <button class="btn btn-sm btn-primary" type="button" :disabled="saving || loading" @click="save">
@@ -369,8 +421,7 @@ watch(() => props.capabilityId, load, { immediate: true })
     <div v-else-if="visibleEntries.length === 0" class="empty-panel">
       <div class="empty-title">包内暂无文件</div>
       <div class="muted" style="font-size: 13px">
-        {{ canEdit ? '可「新增文件 / 上传文件 / 上传文件夹」' : '该能力包为空' }}
-        <template v-if="canEdit && isSkill">；技能可点「技能模板」一键生成 SKILL.md 与 references/scripts/assets</template>
+        {{ canEdit ? editorLead : '该能力包为空' }}
       </div>
     </div>
     <div v-else class="pkg-split">
@@ -515,6 +566,15 @@ watch(() => props.capabilityId, load, { immediate: true })
   white-space: pre-wrap; word-break: break-word;
 }
 .state { padding: 24px 12px; text-align: center; font-size: 13px; }
+.fail-mask {
+  position: fixed; inset: 0; z-index: 200;
+  background: var(--overlay, rgba(15, 23, 42, 0.45));
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+.fail-dialog { width: 440px; max-width: 100%; }
+.fail-dialog h3 { margin: 0 0 10px; }
+.fail-body { margin: 0; white-space: pre-wrap; line-height: 1.55; font-size: 14px; }
+.fail-foot { display: flex; justify-content: flex-end; margin-top: 18px; }
 
 @media (max-width: 720px) {
   .pkg-split { grid-template-columns: 1fr; }

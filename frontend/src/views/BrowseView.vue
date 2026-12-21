@@ -56,9 +56,9 @@ const pageItems = computed(() => {
 const emptyTaskGroups = () => ({ agents: [], skills: [], mcps: [], plugins: [], others: [] })
 
 const taskSections = [
-  { key: 'agents', title: '推荐专家', hint: '场景级问答；依赖技能/连接器会一并带出' },
-  { key: 'skills', title: '相关技能', hint: '问答 SOP，装进专家后提问即可按流程回答' },
-  { key: 'mcps', title: '相关连接器', hint: '给专家接外部系统' }
+  { key: 'agents', title: '推荐专家', hint: '名称或说明对上的专家' },
+  { key: 'skills', title: '相关技能', hint: '名称或说明对上的技能' },
+  { key: 'mcps', title: '相关连接器', hint: '名称或说明对上的连接器' }
 ]
 
 const filters = reactive({

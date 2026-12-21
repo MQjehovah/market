@@ -1,13 +1,18 @@
-"""用户业务密钥保险箱：Fernet 加密存库，调用时按用户注入 env/占位符。"""
+"""用户业务密钥保险箱：Fernet 加密存库，调用时按用户注入 env/占位符。
+
+支持 SECRET_VAULT_KEY_PREVIOUS 轮换解密；密钥可设 expires_at；解密可审计。
+"""
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import re
+from datetime import datetime
 from typing import Any
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,34 +20,92 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.models import Capability, UserSecret
 
+logger = logging.getLogger("market.secret_vault")
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
-def _fernet() -> Fernet:
+def _fernet_from_raw(raw: str) -> Fernet:
+    raw = (raw or "").strip()
+    try:
+        return Fernet(raw.encode("utf-8"))
+    except (ValueError, TypeError, Exception):
+        digest = hashlib.sha256(raw.encode("utf-8")).digest()
+        return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _primary_fernet() -> Fernet:
+    from app.core.env_guard import is_production
+
     settings = get_settings()
     raw = (settings.secret_vault_key or "").strip()
     if raw:
+        return _fernet_from_raw(raw)
+    if is_production():
+        raise RuntimeError(
+            "生产环境必须配置 SECRET_VAULT_KEY，禁止回退 JWT_SECRET 派生保险箱密钥"
+        )
+    return _fernet_from_raw(settings.jwt_secret)
+
+
+def _multi_fernet() -> MultiFernet:
+    """主密钥 + 上一轮密钥（解密兼容）；加密始终用第一个（主密钥）。"""
+    settings = get_settings()
+    fernets = [_primary_fernet()]
+    prev = (settings.secret_vault_key_previous or "").strip()
+    if prev:
         try:
-            return Fernet(raw.encode("utf-8"))
-        except (ValueError, TypeError, Exception):
-            digest = hashlib.sha256(raw.encode("utf-8")).digest()
-            return Fernet(base64.urlsafe_b64encode(digest))
-    digest = hashlib.sha256(settings.jwt_secret.encode("utf-8")).digest()
-    return Fernet(base64.urlsafe_b64encode(digest))
+            fernets.append(_fernet_from_raw(prev))
+        except Exception:  # noqa: BLE001
+            logger.warning("SECRET_VAULT_KEY_PREVIOUS 无效，已忽略")
+    return MultiFernet(fernets)
 
 
 def encrypt_value(plaintext: str) -> str:
-    return _fernet().encrypt(plaintext.encode("utf-8")).decode("utf-8")
+    return _multi_fernet().encrypt(plaintext.encode("utf-8")).decode("utf-8")
 
 
 def decrypt_value(ciphertext: str) -> str:
     try:
-        return _fernet().decrypt(ciphertext.encode("utf-8")).decode("utf-8")
+        return _multi_fernet().decrypt(ciphertext.encode("utf-8")).decode("utf-8")
     except (InvalidToken, ValueError) as exc:
         raise HTTPException(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
-            "密钥解密失败：请检查 SECRET_VAULT_KEY / JWT_SECRET 是否变更",
+            "密钥解密失败：请检查 SECRET_VAULT_KEY / SECRET_VAULT_KEY_PREVIOUS 是否变更",
         ) from exc
+
+
+def secret_is_expired(row: UserSecret, *, now: datetime | None = None) -> bool:
+    if row.expires_at is None:
+        return False
+    return row.expires_at <= (now or datetime.utcnow())
+
+
+async def audit_decrypt(
+    *,
+    actor_user_id: str = "",
+    actor_username: str = "",
+    secret_id: str = "",
+    key_name: str = "",
+    scope: str = "",
+    reason: str = "resolve",
+) -> None:
+    """解密审计（best-effort，不落密文）。"""
+    try:
+        from app.services import admin_audit
+        from app.models import User
+
+        actor = None
+        if actor_user_id:
+            actor = User(id=actor_user_id, username=actor_username or "")
+        await admin_audit.record_admin_action(
+            actor=actor,
+            action="secret.decrypt",
+            target_type="user_secret",
+            target_id=secret_id or key_name,
+            detail={"key_name": key_name, "scope": scope, "reason": reason},
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("解密审计失败: %s", exc)
 
 
 def validate_key_name(key_name: str) -> str:
@@ -62,6 +125,9 @@ def to_secret_out(row: UserSecret) -> dict[str, Any]:
         "scope": row.scope or "",
         "label": row.label or "",
         "has_value": bool(row.ciphertext),
+        "expires_at": row.expires_at,
+        "rotated_at": row.rotated_at,
+        "expired": secret_is_expired(row),
         "updated_at": row.updated_at,
         "created_at": row.created_at,
     }
@@ -100,6 +166,8 @@ async def upsert_secret(
     value: str,
     scope: str = "",
     label: str = "",
+    expires_at: datetime | None = None,
+    clear_expires: bool = False,
 ) -> UserSecret:
     key = validate_key_name(key_name)
     scope_id = await normalize_scope(db, scope)
@@ -113,6 +181,7 @@ async def upsert_secret(
         )
     )
     cipher = encrypt_value(value)
+    now = datetime.utcnow()
     if existing is None:
         row = UserSecret(
             user_id=user_id,
@@ -120,13 +189,20 @@ async def upsert_secret(
             scope=scope_id,
             ciphertext=cipher,
             label=(label or "").strip()[:128],
+            expires_at=expires_at,
+            rotated_at=now,
         )
         db.add(row)
         await db.flush()
         return row
     existing.ciphertext = cipher
+    existing.rotated_at = now
     if (label or "").strip():
         existing.label = (label or "").strip()[:128]
+    if clear_expires:
+        existing.expires_at = None
+    elif expires_at is not None:
+        existing.expires_at = expires_at
     await db.flush()
     return existing
 
@@ -198,13 +274,22 @@ async def resolve_user_env(
     """
     rows = await list_secrets(db, user_id)
     out: dict[str, str] = {}
+    audited = 0
+
+    def _take(row: UserSecret) -> None:
+        nonlocal audited
+        if secret_is_expired(row):
+            return
+        out[row.key_name] = decrypt_value(row.ciphertext)
+        audited += 1
+
     # 先全局
     for row in rows:
         if row.scope:
             continue
         if keys is not None and row.key_name not in keys:
             continue
-        out[row.key_name] = decrypt_value(row.ciphertext)
+        _take(row)
 
     cap_id = (capability_id or "").strip()
     name = (capability_name or "").strip()
@@ -219,7 +304,15 @@ async def resolve_user_env(
                 continue
             if keys is not None and row.key_name not in keys:
                 continue
-            out[row.key_name] = decrypt_value(row.ciphertext)
+            _take(row)
+    # 汇总一条解密审计（避免每个 key 一条刷爆）
+    if audited:
+        await audit_decrypt(
+            actor_user_id=user_id,
+            key_name=",".join(sorted(out.keys())[:8]),
+            scope=name or "",
+            reason="resolve_user_env",
+        )
     return out
 
 

@@ -422,6 +422,7 @@ async def find_published_mcp(db, name: str, version: str | None = None):
             Capability.name == name,
             Capability.type == "mcp",
             Capability.status.in_(("published", "deprecated")),
+            Capability.deleted_at.is_(None),
         )
     )
     if version:
@@ -514,6 +515,13 @@ async def authorize_capability_gateway(
         ok, reason = check_rate_limit(f"user:{user.id}")
         if not ok:
             return None, 429, {"detail": reason}
+        try:
+            from app.services.quota import check_user_qps
+
+            check_user_qps(user.id)
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+            return None, int(exc.status_code), {"detail": detail}
 
         cap = await find_published_mcp(db, name)
         if cap is None:

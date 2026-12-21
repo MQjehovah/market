@@ -23,12 +23,15 @@ from app.models import (
     WorkflowConversation,
     WorkflowExecution,
 )
-from app.permissions import require_admin, role_has_permission
+from app.permissions import require_admin, require_permission, role_has_permission
 from app.schemas import (
     CapabilityOut,
     MessageOut,
     ReviewOut,
     ReviewRequest,
+    RoleCreate,
+    RoleOut,
+    RoleUpdate,
     ServiceTokenCreate,
     ServiceTokenCreated,
     RuntimeSettingsOut,
@@ -53,11 +56,19 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 
 @router.get("/capabilities", response_model=list[CapabilityOut])
-async def list_capabilities(db: DbSession, user: CurrentUser, status_filter: str = "", type_filter: str = ""):
-    require_admin(user)
+async def list_capabilities(
+    db: DbSession,
+    user: CurrentUser,
+    status_filter: str = "",
+    type_filter: str = "",
+    include_deleted: bool = False,
+):
+    require_permission(user, "capability.review")
     stmt = select(Capability).options(
         selectinload(Capability.artifacts), joinedload(Capability.author)
     )
+    if not include_deleted:
+        stmt = stmt.where(Capability.deleted_at.is_(None))
     if status_filter:
         stmt = stmt.where(Capability.status == status_filter)
     if type_filter:
@@ -143,37 +154,108 @@ async def list_capability_reviews(cap_id: str, db: DbSession, user: CurrentUser)
 
 @router.post("/capabilities/{cap_id}/review", response_model=CapabilityOut)
 async def review(cap_id: str, data: ReviewRequest, db: DbSession, user: CurrentUser):
-    require_admin(user)
+    require_permission(user, "capability.review")
     cap = await db.get(Capability, cap_id)
     if cap is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
     cap = await review_capability(db, cap, user, data.action, data.comment)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.review",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"action": data.action, "name": cap.name, "version": cap.version},
+    )
     return to_capability_out(cap)
 
 
 @router.post("/capabilities/{cap_id}/deprecate", response_model=CapabilityOut)
 async def deprecate(cap_id: str, db: DbSession, user: CurrentUser):
-    require_admin(user)
+    require_permission(user, "capability.review")
     cap = await db.get(Capability, cap_id)
     if cap is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
     cap = await change_status(db, cap, "deprecated")
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.deprecate",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"name": cap.name, "version": cap.version},
+    )
     return to_capability_out(cap)
 
 
 @router.post("/capabilities/{cap_id}/archive", response_model=CapabilityOut)
 async def archive(cap_id: str, db: DbSession, user: CurrentUser):
-    require_admin(user)
+    require_permission(user, "capability.review")
     cap = await db.get(Capability, cap_id)
     if cap is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
     cap = await change_status(db, cap, "archived")
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.archive",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"name": cap.name, "version": cap.version},
+    )
     return to_capability_out(cap)
 
 
 @router.delete("/capabilities/{cap_id}", response_model=MessageOut)
-async def hard_delete_capability(cap_id: str, db: DbSession, user: CurrentUser):
-    """管理员硬删除能力（任意状态，含已归档/草稿），用于平台清洗。"""
+async def soft_delete_capability(cap_id: str, db: DbSession, user: CurrentUser):
+    """软删除能力（deleted_at）；保留期内可恢复，到期可由保留任务硬删。"""
+    require_permission(user, "capability.review")
+    cap = await db.get(Capability, cap_id)
+    if cap is None or cap.deleted_at is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
+    from app.services.retention import soft_delete_capability as do_soft
+
+    name, version = cap.name, cap.version
+    await do_soft(db, cap)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.soft_delete",
+        target_type="capability",
+        target_id=cap_id,
+        detail={"name": name, "version": version},
+    )
+    return MessageOut(message=f"已移入回收站 {name} v{version}")
+
+
+@router.post("/capabilities/{cap_id}/restore", response_model=CapabilityOut)
+async def restore_capability(cap_id: str, db: DbSession, user: CurrentUser):
+    require_permission(user, "capability.review")
+    cap = await db.get(Capability, cap_id)
+    if cap is None or cap.deleted_at is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "回收站中无此能力")
+    from app.services.retention import restore_capability as do_restore
+
+    cap = await do_restore(db, cap)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.restore",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"name": cap.name, "version": cap.version},
+    )
+    return to_capability_out(cap)
+
+
+@router.delete("/capabilities/{cap_id}/purge", response_model=MessageOut)
+async def purge_capability(cap_id: str, db: DbSession, user: CurrentUser):
+    """硬删除（仅已软删，或管理员强制清洗）。"""
     require_admin(user)
     cap = await db.get(Capability, cap_id)
     if cap is None:
@@ -182,7 +264,16 @@ async def hard_delete_capability(cap_id: str, db: DbSession, user: CurrentUser):
 
     name, version = cap.name, cap.version
     await delete_capability(db, cap)
-    return MessageOut(message=f"已删除 {name} v{version}")
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.purge",
+        target_type="capability",
+        target_id=cap_id,
+        detail={"name": name, "version": version},
+    )
+    return MessageOut(message=f"已永久删除 {name} v{version}")
 
 
 @router.post("/capabilities/{cap_id}/verify", response_model=CapabilityOut)
@@ -195,6 +286,15 @@ async def verify(cap_id: str, db: DbSession, user: CurrentUser, payload: dict = 
     cap.verified = bool(payload.get("verified", True))
     await db.commit()
     await db.refresh(cap)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="capability.verify",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"verified": cap.verified, "name": cap.name},
+    )
     return to_capability_out(cap)
 
 
@@ -222,22 +322,39 @@ async def registry_import(db: DbSession, user: CurrentUser, payload: dict = Body
             status.HTTP_422_UNPROCESSABLE_ENTITY, "缺少 server(标准 server.json)"
         )
     cap = await import_server(db, server, user)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="registry.import",
+        target_type="capability",
+        target_id=cap.id,
+        detail={"name": cap.name, "version": cap.version},
+    )
     return to_capability_out(cap)
 
 
 @router.get("/users", response_model=list[UserOut])
 async def list_users(db: DbSession, user: CurrentUser):
-    require_admin(user)
-    users = (await db.scalars(select(User).order_by(User.created_at.desc()))).all()
+    require_permission(user, "admin.users")
+    users = (
+        await db.scalars(
+            select(User)
+            .where(User.deleted_at.is_(None))
+            .order_by(User.created_at.desc())
+        )
+    ).all()
     return [UserOut.model_validate(u) for u in users]
 
 
 @router.patch("/users/{user_id}", response_model=UserOut)
 async def update_user(user_id: str, data: UserAdminUpdate, db: DbSession, user: CurrentUser):
-    require_admin(user)
+    require_permission(user, "admin.users")
     target = await db.get(User, user_id)
-    if target is None:
+    if target is None or target.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "用户不存在")
+    from app.services.roles import assert_known_role
+
     # 自我保护：不能禁用/降级自己
     if target.id == user.id:
         if data.is_active is False:
@@ -254,6 +371,7 @@ async def update_user(user_id: str, data: UserAdminUpdate, db: DbSession, user: 
                     select(func.count(User.id)).where(
                         User.role == "admin",
                         User.is_active.is_(True),
+                        User.deleted_at.is_(None),
                         User.id != user_id,
                     )
                 )
@@ -263,6 +381,8 @@ async def update_user(user_id: str, data: UserAdminUpdate, db: DbSession, user: 
                     status.HTTP_409_CONFLICT,
                     "系统至少需要保留一个可用管理员，请先提升其他用户为管理员",
                 )
+    if data.role is not None:
+        await assert_known_role(db, data.role)
     if data.username is not None and data.username != target.username:
         exists = await db.scalar(
             select(User.id).where(User.username == data.username, User.id != user_id)
@@ -295,49 +415,69 @@ async def update_user(user_id: str, data: UserAdminUpdate, db: DbSession, user: 
         target.password_hash = hash_password(data.password)
     await db.commit()
     await db.refresh(target)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="user.update",
+        target_type="user",
+        target_id=target.id,
+        detail={
+            "username": target.username,
+            "role": target.role,
+            "is_active": target.is_active,
+            "password_changed": bool(data.password),
+        },
+    )
     return UserOut.model_validate(target)
 
 
 @router.delete("/users/{user_id}", response_model=MessageOut)
 async def delete_user(user_id: str, db: DbSession, user: CurrentUser):
-    """删除用户：其发布的能力自动转移给当前管理员，再删除账号。"""
-    require_admin(user)
+    """软删除用户：停用并打 deleted_at；能力归属转给当前管理员。"""
+    require_permission(user, "admin.users")
+    from datetime import datetime
+
     if user_id == user.id:
         raise HTTPException(status.HTTP_409_CONFLICT, "不能删除当前登录的管理员账号")
     target = await db.get(User, user_id)
-    if target is None:
+    if target is None or target.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "用户不存在")
     authored = (
         await db.scalars(select(Capability).where(Capability.author_id == user_id))
     ).all()
     for cap in authored:
         cap.author_id = user.id
-    await db.execute(delete(UserCapability).where(UserCapability.user_id == user_id))
-    await db.execute(delete(Subscription).where(Subscription.user_id == user_id))
-    await db.execute(delete(Rating).where(Rating.user_id == user_id))
-    await db.execute(delete(Notification).where(Notification.user_id == user_id))
-    await db.execute(delete(UsageEvent).where(UsageEvent.user_id == user_id))
-    await db.execute(delete(ServiceToken).where(ServiceToken.user_id == user_id))
-    await db.execute(delete(ServiceToken).where(ServiceToken.created_by == user_id))
-    await db.execute(delete(AgentBinding).where(AgentBinding.created_by == user_id))
-    await db.execute(delete(A2ATask).where(A2ATask.created_by == user_id))
-    await db.execute(delete(WorkflowExecution).where(WorkflowExecution.created_by == user_id))
-    await db.execute(delete(WorkflowConversation).where(WorkflowConversation.created_by == user_id))
-    await db.execute(delete(Review).where(Review.reviewer_id == user_id))
-    await db.execute(delete(UserSecret).where(UserSecret.user_id == user_id))
-    await db.delete(target)
+    uname = target.username
+    target.is_active = False
+    target.deleted_at = datetime.utcnow()
     await db.commit()
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="user.soft_delete",
+        target_type="user",
+        target_id=user_id,
+        detail={"username": uname, "transferred_capabilities": len(authored)},
+    )
     return MessageOut(
-        message=f"用户 {target.username} 已删除，其 {len(authored)} 个能力已转移给当前管理员"
+        message=f"用户 {uname} 已停用并移入回收站，其 {len(authored)} 个能力已转移给当前管理员"
     )
 
 
 @router.post("/users", response_model=UserOut, status_code=status.HTTP_201_CREATED)
 async def create_user(data: UserAdminCreate, db: DbSession, user: CurrentUser):
     """管理员新增用户（可指定角色）。"""
-    require_admin(user)
+    require_permission(user, "admin.users")
+    from app.services.roles import assert_known_role
+
+    await assert_known_role(db, data.role)
     exists = await db.scalar(
-        select(User.id).where(or_(User.username == data.username, User.email == data.email))
+        select(User.id).where(
+            or_(User.username == data.username, User.email == data.email),
+            User.deleted_at.is_(None),
+        )
     )
     if exists:
         raise HTTPException(status.HTTP_409_CONFLICT, "用户名或邮箱已被使用")
@@ -362,12 +502,21 @@ async def create_user(data: UserAdminCreate, db: DbSession, user: CurrentUser):
         await ensure_default_on_joins(db, new_user)
     except Exception:  # noqa: BLE001
         pass
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="user.create",
+        target_type="user",
+        target_id=new_user.id,
+        detail={"username": new_user.username, "role": new_user.role},
+    )
     return UserOut.model_validate(new_user)
 
 
 @router.get("/stats", response_model=StatsOut)
 async def global_stats(db: DbSession, user: CurrentUser):
-    require_admin(user)
+    require_permission(user, "admin.stats")
     return await build_stats(db, user, scope="all")
 
 
@@ -377,9 +526,114 @@ async def own_stats(db: DbSession, user: CurrentUser):
     return await build_stats(db, user, scope="own")
 
 
+@router.get("/permissions")
+async def list_permission_catalog(user: CurrentUser):
+    require_permission(user, "admin.roles")
+    from app.services.roles import permission_catalog
+
+    return {"items": permission_catalog()}
+
+
+@router.get("/roles", response_model=list[RoleOut])
+async def admin_list_roles(db: DbSession, user: CurrentUser):
+    require_permission(user, "admin.roles")
+    from app.services import roles as roles_svc
+
+    rows = await roles_svc.list_roles(db)
+    return [RoleOut(**roles_svc.role_to_out(r)) for r in rows]
+
+
+@router.post("/roles", response_model=RoleOut, status_code=status.HTTP_201_CREATED)
+async def admin_create_role(data: RoleCreate, db: DbSession, user: CurrentUser):
+    require_permission(user, "admin.roles")
+    from app.services import roles as roles_svc
+
+    row = await roles_svc.create_role(
+        db,
+        name=data.name,
+        label=data.label,
+        description=data.description,
+        permissions=data.permissions,
+    )
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="role.create",
+        target_type="role",
+        target_id=row.name,
+        detail={"permissions": list(row.permissions or [])},
+    )
+    return RoleOut(**roles_svc.role_to_out(row))
+
+
+@router.put("/roles/{name}", response_model=RoleOut)
+async def admin_update_role(name: str, data: RoleUpdate, db: DbSession, user: CurrentUser):
+    require_permission(user, "admin.roles")
+    from app.services import roles as roles_svc
+
+    row = await roles_svc.update_role(
+        db,
+        name,
+        label=data.label,
+        description=data.description,
+        permissions=data.permissions,
+    )
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="role.update",
+        target_type="role",
+        target_id=row.name,
+        detail={"permissions": list(row.permissions or [])},
+    )
+    return RoleOut(**roles_svc.role_to_out(row))
+
+
+@router.delete("/roles/{name}", response_model=MessageOut)
+async def admin_delete_role(name: str, db: DbSession, user: CurrentUser):
+    require_permission(user, "admin.roles")
+    from app.services import roles as roles_svc
+
+    await roles_svc.delete_role(db, name)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="role.delete",
+        target_type="role",
+        target_id=name,
+    )
+    return MessageOut(message=f"已删除角色 {name}")
+
+
+@router.post("/retention/prune")
+async def admin_prune_retention(db: DbSession, user: CurrentUser):
+    """按配置 TTL 清理用量/OBO/网关调用/管理审计/过期执行。"""
+    require_permission(user, "admin.retention")
+    from app.config import get_settings
+    from app.services.retention import prune_audit_tables, purge_soft_deleted_capabilities
+
+    pruned = await prune_audit_tables(db)
+    purged = await purge_soft_deleted_capabilities(
+        db, older_than_days=get_settings().retention_soft_delete_purge_days
+    )
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="retention.prune",
+        target_type="retention",
+        target_id="all",
+        detail={"pruned": pruned, "purged_capabilities": purged},
+    )
+    return {"pruned": pruned, "purged_capabilities": purged}
+
+
 @router.get("/service-tokens", response_model=list[ServiceTokenOut])
 async def admin_list_service_tokens(db: DbSession, user: CurrentUser):
-    require_admin(user)
+    require_permission(user, "admin.tokens")
     rows = await list_service_tokens(db)
     user_ids = {r.user_id for r in rows}
     names: dict[str, str] = {}
@@ -413,7 +667,7 @@ async def admin_list_service_tokens(db: DbSession, user: CurrentUser):
 async def admin_create_service_token(
     data: ServiceTokenCreate, db: DbSession, user: CurrentUser
 ):
-    require_admin(user)
+    require_permission(user, "admin.tokens")
     row, raw = await create_service_token(
         db,
         admin=user,
@@ -421,6 +675,15 @@ async def admin_create_service_token(
         scopes=data.scopes,
         expires_days=data.expires_days,
         user_id=data.user_id,
+    )
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="service_token.create",
+        target_type="service_token",
+        target_id=row.id,
+        detail={"name": row.name, "scopes": list(row.scopes or []), "user_id": row.user_id},
     )
     svc = await db.get(User, row.user_id)
     return ServiceTokenCreated(
@@ -441,8 +704,17 @@ async def admin_create_service_token(
 
 @router.post("/service-tokens/{token_id}/revoke", response_model=ServiceTokenOut)
 async def admin_revoke_service_token(token_id: str, db: DbSession, user: CurrentUser):
-    require_admin(user)
+    require_permission(user, "admin.tokens")
     row = await revoke_service_token(db, token_id)
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="service_token.revoke",
+        target_type="service_token",
+        target_id=row.id,
+        detail={"name": row.name},
+    )
     svc = await db.get(User, row.user_id)
     return ServiceTokenOut(
         id=row.id,
@@ -473,13 +745,173 @@ def _runtime_settings_out() -> RuntimeSettingsOut:
 @router.get("/runtime-settings", response_model=RuntimeSettingsOut)
 async def get_runtime_settings(user: CurrentUser):
     """运行时可变配置（读取即最新；改后无需重启，run_agent 每次生效）。"""
-    require_admin(user)
+    require_permission(user, "admin.runtime")
     return _runtime_settings_out()
 
 
 @router.put("/runtime-settings", response_model=RuntimeSettingsOut)
 async def put_runtime_settings(data: RuntimeSettingsUpdate, user: CurrentUser):
     """更新运行时配置；agent_max_iterations 传 null 则恢复默认。"""
-    require_admin(user)
+    require_permission(user, "admin.runtime")
     runtime_settings.save({"agent_max_iterations": data.agent_max_iterations})
+    from app.services import admin_audit
+
+    await admin_audit.record_admin_action(
+        actor=user,
+        action="runtime_settings.update",
+        target_type="runtime_settings",
+        target_id="agent_max_iterations",
+        detail={"agent_max_iterations": data.agent_max_iterations},
+    )
     return _runtime_settings_out()
+
+
+@router.get("/audit-logs")
+async def list_admin_audit_logs(
+    user: CurrentUser,
+    limit: int = 100,
+    action: str = "",
+    actor_user_id: str = "",
+    target_type: str = "",
+):
+    """管理操作审计列表（倒序，limit ≤1000）。"""
+    require_permission(user, "admin.audit.read")
+    from app.services import admin_audit
+
+    items = await admin_audit.list_admin_audits(
+        limit=limit,
+        action=action or None,
+        actor_user_id=actor_user_id or None,
+        target_type=target_type or None,
+    )
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/obo-calls")
+async def list_obo_calls(
+    user: CurrentUser,
+    limit: int = 100,
+    subject_user_id: str = "",
+    target: str = "",
+    ok: bool | None = None,
+    execution_id: str = "",
+):
+    """OBO 全链路审计（Market→RAG 等）：倒序，limit 夹紧 ≤1000。"""
+    require_permission(user, "admin.audit.read")
+    from app.services import obo_audit
+
+    calls = await obo_audit.list_obo_calls(
+        limit=limit,
+        subject_user_id=subject_user_id or None,
+        target=target or None,
+        ok=ok,
+        execution_id=execution_id or None,
+    )
+    return {"calls": calls, "count": len(calls)}
+
+
+@router.get("/workflow-executions")
+async def admin_list_workflow_executions(
+    db: DbSession,
+    user: CurrentUser,
+    limit: int = 50,
+    state: str = "",
+    workflow_id: str = "",
+    user_id: str = "",
+):
+    """全局工作流运行列表（admin）。"""
+    require_permission(user, "admin.audit.read")
+    lim = max(1, min(int(limit or 50), 200))
+    stmt = (
+        select(WorkflowExecution)
+        .where(WorkflowExecution.deleted_at.is_(None))
+        .order_by(WorkflowExecution.created_at.desc())
+        .limit(lim)
+    )
+    if state:
+        stmt = stmt.where(WorkflowExecution.state == state)
+    if workflow_id:
+        stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
+    if user_id:
+        stmt = stmt.where(WorkflowExecution.created_by == user_id)
+    rows = list((await db.scalars(stmt)).all())
+    wf_ids = {r.workflow_id for r in rows}
+    names: dict[str, str] = {}
+    if wf_ids:
+        caps = list(
+            (await db.scalars(select(Capability).where(Capability.id.in_(wf_ids)))).all()
+        )
+        names = {c.id: c.name for c in caps}
+    return {
+        "count": len(rows),
+        "executions": [
+            {
+                "id": r.id,
+                "workflow_id": r.workflow_id,
+                "workflow_name": names.get(r.workflow_id, ""),
+                "state": r.state,
+                "duration_ms": int(getattr(r, "duration_ms", 0) or 0),
+                "failed_node_id": getattr(r, "failed_node_id", "") or "",
+                "parent_execution_id": getattr(r, "parent_execution_id", "") or "",
+                "error": (r.error or "")[:200],
+                "created_by": r.created_by,
+                "started_at": r.started_at.isoformat() if getattr(r, "started_at", None) else "",
+                "finished_at": r.finished_at.isoformat() if getattr(r, "finished_at", None) else "",
+                "created_at": r.created_at.isoformat() if r.created_at else "",
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/workflow-executions/summary")
+async def admin_workflow_executions_summary(db: DbSession, user: CurrentUser):
+    """近 24h 运行汇总：running / 成功失败数 / duration p50。"""
+    require_permission(user, "admin.audit.read")
+    from datetime import datetime, timedelta, timezone
+
+    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=24)
+    rows = list(
+        (
+            await db.scalars(
+                select(WorkflowExecution).where(WorkflowExecution.created_at >= since)
+            )
+        ).all()
+    )
+    running = sum(1 for r in rows if r.state == "running")
+    waiting = sum(1 for r in rows if r.state == "waiting")
+    succeeded = sum(1 for r in rows if r.state == "succeeded")
+    failed = sum(1 for r in rows if r.state == "failed")
+    canceled = sum(1 for r in rows if r.state == "canceled")
+    durations = sorted(
+        int(getattr(r, "duration_ms", 0) or 0)
+        for r in rows
+        if r.state in ("succeeded", "failed", "canceled") and int(getattr(r, "duration_ms", 0) or 0) > 0
+    )
+    p50 = durations[len(durations) // 2] if durations else 0
+    return {
+        "window_hours": 24,
+        "total": len(rows),
+        "running": running,
+        "waiting": waiting,
+        "succeeded": succeeded,
+        "failed": failed,
+        "canceled": canceled,
+        "duration_p50_ms": p50,
+    }
+
+
+@router.get("/workflow-executions/{exec_id}")
+async def admin_workflow_execution_detail(exec_id: str, db: DbSession, user: CurrentUser):
+    """执行详情：metrics/timeline + 同 execution_id 的 OBO 侧链。"""
+    require_permission(user, "admin.audit.read")
+    from app.routers.workflows import _to_out
+    from app.services import obo_audit
+
+    execution = await db.get(WorkflowExecution, exec_id)
+    if execution is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "执行记录不存在")
+    cap = await db.get(Capability, execution.workflow_id)
+    out = _to_out(execution, cap)
+    obo = await obo_audit.list_obo_calls(limit=50, execution_id=exec_id)
+    return {"execution": out.model_dump(mode="json"), "obo_calls": obo}

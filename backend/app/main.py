@@ -1,10 +1,12 @@
 """FastAPI 应用入口。"""
 
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
 from app.config import get_settings
@@ -19,6 +21,7 @@ from app.routers import (
     authoring,
     bindings,
     capability_auth,
+    code_graph,
     customize_edit,
     im_channel,
     mcp_edit,
@@ -35,6 +38,7 @@ from app.routers import (
 from app.models import MCPGatewayServer
 from app.seed import seed_if_empty
 from app.services.mcp_gateway import GatewayASGIApp, GatewayRegistry, row_to_config
+from app.services.metrics import collect_health, observe_request, render_metrics
 
 
 async def _load_gateway_config(name: str) -> dict | None:
@@ -101,11 +105,28 @@ app.add_middleware(
     expose_headers=["X-Market-Error-Code"],
 )
 
+@app.middleware("http")
+async def _metrics_middleware(request: Request, call_next):
+    started = time.perf_counter()
+    response = await call_next(request)
+    try:
+        observe_request(
+            request.method,
+            request.url.path,
+            response.status_code,
+            time.perf_counter() - started,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return response
+
+
 app.include_router(auth.router)
 app.include_router(portal.router)
 app.include_router(publish.router)
 app.include_router(admin.router)
 app.include_router(runtime.router)
+app.include_router(code_graph.router)
 app.include_router(assemble.router)
 app.include_router(workflows.router)
 app.include_router(triggers.router)
@@ -136,6 +157,21 @@ async def root():
         "version": settings.app_version,
         "docs": "/docs",
     }
+
+
+@app.get("/healthz")
+async def healthz():
+    """存活/就绪：含 DB / Redis（可选）检查。"""
+    body = await collect_health()
+    code = 200 if body.get("status") == "ok" else 503
+    return JSONResponse(content=body, status_code=code)
+
+
+@app.get("/metrics")
+async def metrics():
+    """Prometheus 文本指标（需安装 prometheus-client）。"""
+    body, content_type = render_metrics()
+    return Response(content=body, media_type=content_type)
 
 
 # 生产部署时若存在前端构建产物，则由后端直接托管。

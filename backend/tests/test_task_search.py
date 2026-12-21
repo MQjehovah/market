@@ -32,6 +32,49 @@ def test_function_word_bigrams_do_not_match():
     assert matched == []
 
 
+def test_type_word_bigram_does_not_pull_other_skills():
+    from types import SimpleNamespace
+
+    other = SimpleNamespace(
+        name="tdd-workflow",
+        display_name="TDD 开发工作流",
+        category="",
+        tags=["TDD"],
+        description="测试驱动开发技能：红灯-绿灯-重构三步循环",
+        readme_md="",
+    )
+    mine = SimpleNamespace(
+        name="skill",
+        display_name="走查技能",
+        category="",
+        tags=[],
+        description="",
+        readme_md="# 走查技能",
+    )
+    terms = tokenize_query("走查技能")
+    other_score, _ = score_capability(other, terms)
+    mine_score, matched = score_capability(mine, terms)
+    assert other_score == 0
+    assert mine_score > 0
+    assert "走查技能" in matched
+
+
+def test_type_word_query_still_matches():
+    from types import SimpleNamespace
+
+    cap = SimpleNamespace(
+        name="tdd-workflow",
+        display_name="TDD 开发工作流",
+        category="",
+        tags=[],
+        description="测试驱动开发技能",
+        readme_md="",
+    )
+    score, matched = score_capability(cap, tokenize_query("技能"))
+    assert score > 0
+    assert "技能" in matched
+
+
 def test_score_prefers_name_over_description():
     from types import SimpleNamespace
 

@@ -5,8 +5,8 @@ import {
   INSTALL_POLICY_LABELS,
   TYPE_COLORS,
   TYPE_LABELS,
+  cardBlurb,
   isBrowseTagNoise,
-  plainExcerpt,
   stars,
   assetUrl
 } from '../utils/format'
@@ -32,7 +32,7 @@ const showStatus = computed(() => !['published'].includes(props.cap.status))
 
 /** 展示名: 中文 display_name 优先(name 为标准机器名/内部标识) */
 const displayName = computed(() => (props.cap.display_name || '').trim() || props.cap.name)
-const blurb = computed(() => plainExcerpt(props.cap.description) || '暂无描述')
+const blurb = computed(() => cardBlurb(props.cap))
 const showDeploy = computed(() => props.cap.distribution === 'remote' || props.cap.distribution === 'local')
 const isImported = computed(() => (props.cap.provenance?.origin || '') === 'mcp-registry')
 const provenanceTitle = computed(() => {

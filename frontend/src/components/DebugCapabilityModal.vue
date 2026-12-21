@@ -19,12 +19,16 @@ const textInput = ref('')
 const mode = ref('form')
 const result = ref(null)
 const error = ref('')
+const stopped = ref(false)
 const busy = ref(false)
 const copied = ref(false)
+/** @type {import('vue').Ref<AbortController | null>} */
+const abortCtrl = ref(null)
 const liveReasoning = ref('')
 const liveOutput = ref('')
 const liveTools = ref([])
 const liveRound = ref(0)
+const liveStatus = ref('')
 const mcpTools = ref([])
 const mcpSelected = ref('')
 const mcpParams = ref('{}')
@@ -82,11 +86,49 @@ function resetLive() {
   liveOutput.value = ''
   liveTools.value = []
   liveRound.value = 0
+  liveStatus.value = ''
+}
+
+function statusText(ev) {
+  const phase = ev?.phase || ''
+  const detail = ev?.detail || ''
+  if (phase === 'resolving_deps') return '准备中：解析依赖…'
+  if (phase === 'connecting_mcp') return detail ? `准备中：连接 ${detail}…` : '准备中：连接 MCP…'
+  if (phase === 'ready') return '准备完成，开始推理…'
+  return phase ? `准备中：${phase}` : ''
+}
+
+const wfExecId = ref('')
+
+async function stopRun() {
+  const eid = wfExecId.value
+  if (eid) {
+    try {
+      await api.post(`/runtime/workflows/executions/${eid}/cancel`, {})
+    } catch {
+      /* ignore */
+    }
+  }
+  const ctrl = abortCtrl.value
+  if (ctrl) {
+    ctrl.abort()
+    abortCtrl.value = null
+  }
+}
+
+function isAbortError(e) {
+  return (
+    e?.name === 'AbortError' ||
+    e?.code === 20 ||
+    (typeof DOMException !== 'undefined' && e instanceof DOMException && e.name === 'AbortError')
+  )
 }
 
 function reset() {
+  stopRun()
   result.value = null
   error.value = ''
+  stopped.value = false
   busy.value = false
   copied.value = false
   resetLive()
@@ -226,7 +268,12 @@ function switchMode(m) {
 
 function onAgentStreamEvent(ev) {
   if (!ev || !ev.type) return
+  if (ev.type === 'status') {
+    liveStatus.value = statusText(ev)
+    return
+  }
   if (ev.type === 'round_start') {
+    liveStatus.value = ''
     liveRound.value = Number(ev.round) || liveRound.value + 1
     return
   }
@@ -272,6 +319,10 @@ function onAgentStreamEvent(ev) {
     if (envelope.output) liveOutput.value = envelope.output
     return
   }
+  if (ev.type === 'canceled') {
+    stopped.value = true
+    return
+  }
   if (ev.type === 'error') {
     error.value = ev.error || '执行失败'
   }
@@ -279,22 +330,58 @@ function onAgentStreamEvent(ev) {
 
 async function run() {
   error.value = ''
+  stopped.value = false
   result.value = null
   resetLive()
   const cap = props.cap
   if (!cap) return
+  const ctrl = isAgentLike.value || isWorkflow.value ? new AbortController() : null
+  if (ctrl) abortCtrl.value = ctrl
   busy.value = true
   try {
     const name = encodeURIComponent(cap.name)
     if (isAgentLike.value) {
       await api.streamPost(
-        `/runtime/agents/${name}/tasks?stream=true&include_trace=true`,
+        `/runtime/agents/${name}/tasks?stream=true`,
         { task: textInput.value },
-        onAgentStreamEvent
+        onAgentStreamEvent,
+        { signal: ctrl.signal }
       )
-      if (!result.value && !error.value) {
+      if (!result.value && !error.value && !stopped.value) {
         error.value = '流式结束但未收到结果'
       }
+      return
+    }
+    if (isWorkflow.value) {
+      liveStatus.value = '工作流启动…'
+      wfExecId.value = ''
+      await api.streamPost(
+        `/runtime/workflows/${name}/executions?stream=true`,
+        { input: JSON.parse(jsonInput.value || '{}') },
+        (ev) => {
+          if (!ev || !ev.type) return
+          if (ev.type === 'execution_start' && ev.execution_id) {
+            wfExecId.value = ev.execution_id
+          }
+          if (ev.type === 'wave' && Array.isArray(ev.ready)) {
+            liveStatus.value = `运行中：${ev.ready.join(', ')}`
+          }
+          if (ev.type === 'node_end') {
+            liveStatus.value = `节点 ${ev.node_id} → ${ev.status || 'done'}`
+          }
+          if (ev.type === 'done' && ev.execution) {
+            result.value = { ok: true, action: 'workflow_execute', result: ev.execution }
+            liveStatus.value = ev.state || ev.execution.state || 'done'
+            wfExecId.value = ev.execution.id || wfExecId.value
+          }
+          if (ev.type === 'error') {
+            error.value = ev.error || '执行失败'
+            if (ev.execution) result.value = { ok: false, result: ev.execution }
+          }
+          if (ev.type === 'canceled') stopped.value = true
+        },
+        { signal: ctrl.signal }
+      )
       return
     }
     let path = ''
@@ -305,17 +392,19 @@ async function run() {
     } else if (isSkill.value) {
       path = `/runtime/skills/${name}/activate`
       payload = { context: textInput.value }
-    } else if (isWorkflow.value) {
-      path = `/runtime/workflows/${name}/executions`
-      payload = { input: JSON.parse(jsonInput.value || '{}') }
     } else {
       path = `/runtime/mcp/${name}/install`
       payload = { config: JSON.parse(jsonInput.value || '{}') }
     }
     result.value = await api.post(path, payload)
   } catch (e) {
-    error.value = e.message
+    if (ctrl && (isAbortError(e) || ctrl.signal.aborted)) {
+      stopped.value = true
+    } else {
+      error.value = e.message
+    }
   } finally {
+    if (ctrl && abortCtrl.value === ctrl) abortCtrl.value = null
     busy.value = false
   }
 }
@@ -578,16 +667,23 @@ function stepBadge(name) {
         <span class="muted" style="font-size: 12px">调用会计入用量；需为管理员、能力作者或已加入者</span>
         <div class="flex" style="gap: 10px">
           <button class="btn" @click="emit('close')">关闭</button>
+          <button v-if="busy && (isAgentLike || isWorkflow)" class="btn" type="button" @click="stopRun">停止</button>
           <button v-if="!isMcp" class="btn btn-primary" :disabled="busy" @click="run">{{ busy ? '执行中…' : '执行' }}</button>
         </div>
       </div>
 
+      <div v-if="stopped && !error && !busy" class="muted mt-12" style="font-size: 13px">已停止</div>
       <div
-        v-if="isAgentLike && (busy || liveReasoning || liveTools.length || liveOutput) && !result"
+        v-if="(isAgentLike || isWorkflow) && (busy || stopped || liveStatus || liveReasoning || liveTools.length || liveOutput) && !result"
         class="result mt-16"
       >
         <div class="flex-between">
-          <h4 style="margin: 0">执行中{{ liveRound ? ` · 第 ${liveRound} 轮` : '' }}</h4>
+          <h4 style="margin: 0">
+            <template v-if="busy">执行中</template>
+            <template v-else-if="stopped">已停止</template>
+            <template v-else>执行中</template>
+            {{ liveRound ? ` · 第 ${liveRound} 轮` : '' }}{{ liveStatus ? ` · ${liveStatus}` : '' }}
+          </h4>
           <span class="muted" style="font-size: 12px">流式推送</span>
         </div>
         <details v-if="liveReasoning" class="mt-12" open>

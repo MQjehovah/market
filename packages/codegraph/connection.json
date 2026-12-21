@@ -1,0 +1,10 @@
+{
+  "name": "codegraph",
+  "transport": "stdio",
+  "command": "python",
+  "args": ["implementation/codegraph_server.py"],
+  "env": {
+    "MARKET_URL": "${MARKET_URL}",
+    "MARKET_TOKEN": "${MARKET_TOKEN}"
+  }
+}

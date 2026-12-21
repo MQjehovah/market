@@ -665,7 +665,14 @@ async def capability_package_tree(cap_id: str, db: DbSession, user: OptionalUser
     cap = next((c for c in visible if c.id == cap_id), None)
     if cap is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "能力不存在")
-    blob, artifact = _load_artifact_bytes(cap)
+    # 新建草稿还没有包：编辑器打开文件页就会拉树，空列表即可，不要 404。
+    artifact = _latest_artifact(cap)
+    if artifact is None:
+        return PackageTreeOut()
+    try:
+        blob = get_storage().open(artifact.uri).read()
+    except Exception as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "能力包文件不可用") from exc
     files = list_package_entries(blob)
     return PackageTreeOut(
         files=files,

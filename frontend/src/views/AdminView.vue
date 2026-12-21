@@ -23,6 +23,7 @@ import PackagePreview from '../components/PackagePreview.vue'
 import AdminTrialPanel from '../components/AdminTrialPanel.vue'
 import RegistryImportPanel from '../components/RegistryImportPanel.vue'
 import AdminTokensPanel from '../components/AdminTokensPanel.vue'
+import AdminWorkflowRunsPanel from '../components/AdminWorkflowRunsPanel.vue'
 import ConfirmActionModal from '../components/ConfirmActionModal.vue'
 
 const route = useRoute()
@@ -30,7 +31,7 @@ const router = useRouter()
 
 const __API_BASE__ = (import.meta.env.BASE_URL || '/').replace(/\/$/, '') + '/api'
 
-const SECTIONS = ['caps', 'users', 'gateway', 'tokens']
+const SECTIONS = ['caps', 'users', 'gateway', 'tokens', 'runs']
 const SECTION_META = {
   caps: { label: '能力管理', hint: '审核上架、下架归档统一管理' },
   users: { label: '用户管理', hint: '按姓名、工号或部门查找，再改角色和启停' },
@@ -38,6 +39,10 @@ const SECTION_META = {
   tokens: {
     label: '服务令牌',
     hint: '给 Agent / CI / 网关消费方发 M2M Bearer（mkt_svc_…），免交互式登录'
+  },
+  runs: {
+    label: '工作流运行',
+    hint: '全局执行列表、节点耗时时间线，以及关联的知识库 OBO 审计'
   }
 }
 
@@ -1448,6 +1453,8 @@ watch(
       </section>
 
       <AdminTokensPanel v-else-if="section === 'tokens'" />
+
+      <AdminWorkflowRunsPanel v-else-if="section === 'runs'" />
 
     <ConfirmActionModal
       :show="!!confirmAction"
