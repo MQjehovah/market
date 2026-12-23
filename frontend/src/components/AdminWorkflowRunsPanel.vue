@@ -103,6 +103,92 @@ const timeline = computed(() => detail.value?.execution?.timeline || [])
 const metrics = computed(() => detail.value?.execution?.node_metrics || {})
 const oboCalls = computed(() => detail.value?.obo_calls || [])
 const exec = computed(() => detail.value?.execution || null)
+const endOut = computed(() => exec.value?.outputs?.end || exec.value?.outputs || {})
+const nodeOutputs = computed(() => exec.value?.node_outputs || {})
+
+/**
+ * 运行列表/详情按 workflow.json 的 display 声明渲染 end 输出：
+ *   "display": { "title": "工单 {ticket_id} · {label}", "fields": [{ "key": "...", "label": "...", "format": "text|pre|json" }] }
+ * 未声明时列表只显示元信息，详情回退原始输出 JSON。
+ */
+function outputValueText(v) {
+  if (v == null) return ''
+  if (Array.isArray(v)) {
+    return v
+      .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
+      .join('\n')
+  }
+  if (typeof v === 'object') {
+    try {
+      return JSON.stringify(v, null, 2)
+    } catch {
+      return String(v)
+    }
+  }
+  return String(v)
+}
+
+function rowEndOutputs(r) {
+  if (r?.end_outputs && typeof r.end_outputs === 'object') return r.end_outputs
+  const outs = r?.outputs || {}
+  return outs.end && typeof outs.end === 'object' ? outs.end : outs || {}
+}
+
+function rowDisplay(r) {
+  const d = r?.display
+  return d && typeof d === 'object' ? d : {}
+}
+
+function renderDisplayTitle(tpl, out) {
+  const text = String(tpl || '').trim()
+  if (!text) return ''
+  return text
+    .replace(/\{([A-Za-z0-9_.-]+)\}/g, (_, k) => outputValueText(out?.[k]).split('\n')[0].trim())
+    .replace(/\s*[·|/\-]\s*$/, '')
+    .replace(/^\s*[·|/\-]+\s*/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+function displayFields(config, out) {
+  const fields = Array.isArray(config?.fields) ? config.fields : []
+  const rows = []
+  for (const f of fields) {
+    if (!f || !f.key) continue
+    const text = outputValueText(out?.[f.key]).trim()
+    if (!text) continue
+    const declared = String(f.format || 'auto').toLowerCase()
+    const format =
+      declared && declared !== 'auto'
+        ? declared
+        : text.includes('\n') || text.length > 120
+          ? 'pre'
+          : 'text'
+    rows.push({ key: f.key, label: f.label || f.key, text, format })
+  }
+  return rows
+}
+
+function rowTitle(r) {
+  return renderDisplayTitle(rowDisplay(r).title, rowEndOutputs(r))
+}
+
+function rowFields(r) {
+  return displayFields(rowDisplay(r), rowEndOutputs(r))
+}
+
+const detailDisplayFields = computed(() => {
+  const cfg = detail.value?.display || {}
+  return displayFields(cfg, endOut.value || {})
+})
+
+function pretty(value) {
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
 </script>
 
 <template>
@@ -147,9 +233,15 @@ const exec = computed(() => detail.value?.execution || null)
             <span class="badge" :class="STATE_CLASS[r.state] || 'badge-muted'">{{ stateLabel(r.state) }}</span>
           </div>
           <div class="row-meta muted">
+            <span v-if="rowTitle(r)" class="row-title">{{ rowTitle(r) }}</span>
             <span>{{ fmtMs(r.duration_ms) }}</span>
             <span v-if="r.failed_node_id">失败节点 {{ r.failed_node_id }}</span>
             <span>{{ formatDate(r.created_at || r.started_at) }}</span>
+          </div>
+          <div v-for="f in rowFields(r)" :key="f.key" class="row-brief">
+            <span class="k">{{ f.label }}</span>
+            <pre v-if="f.format === 'pre' || f.format === 'json' || f.format === 'code'" class="row-pre">{{ f.text }}</pre>
+            <span v-else class="row-text">{{ f.text }}</span>
           </div>
           <div v-if="r.error" class="row-err">{{ r.error }}</div>
         </button>
@@ -175,6 +267,29 @@ const exec = computed(() => detail.value?.execution || null)
             </div>
             <div v-if="exec.error"><span class="k">错误</span><span class="err">{{ exec.error }}</span></div>
           </div>
+
+          <h4>输出摘要</h4>
+          <div v-if="detailDisplayFields.length" class="wf-output">
+            <div v-for="f in detailDisplayFields" :key="f.key" class="wf-field">
+              <span class="k">{{ f.label }}</span>
+              <pre v-if="f.format === 'pre' || f.format === 'json' || f.format === 'code'" class="mono out-pre">{{ f.text }}</pre>
+              <span v-else>{{ f.text }}</span>
+            </div>
+          </div>
+          <div v-else-if="endOut && Object.keys(endOut).length" class="wf-output">
+            <div class="muted">工作流未声明 display 展示配置，可在下方查看完整输出 JSON。</div>
+          </div>
+          <div v-if="endOut && Object.keys(endOut).length" class="wf-output">
+            <details class="raw-out">
+              <summary>完整输出 JSON</summary>
+              <pre class="mono out-pre">{{ pretty(endOut) }}</pre>
+            </details>
+          </div>
+          <div v-if="!(endOut && Object.keys(endOut).length)" class="muted">无输出</div>
+          <details v-if="Object.keys(nodeOutputs).length" class="raw-out">
+            <summary>各节点输出（ticket / comments / assess / conclude / parse / evidence）</summary>
+            <pre class="mono out-pre">{{ pretty(nodeOutputs) }}</pre>
+          </details>
 
           <h4>节点耗时</h4>
           <div v-if="!Object.keys(metrics).length" class="muted">无节点指标</div>
@@ -246,7 +361,7 @@ const exec = computed(() => detail.value?.execution || null)
 .chip.bad { border-color: rgba(220, 38, 38, 0.45); }
 .desk {
   display: grid;
-  grid-template-columns: minmax(260px, 360px) 1fr;
+  grid-template-columns: minmax(320px, 460px) 1fr;
   gap: 12px;
   min-height: 480px;
 }
@@ -280,6 +395,25 @@ const exec = computed(() => detail.value?.execution || null)
 .name { font-weight: 600; }
 .row-meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; margin-top: 4px; }
 .row-err { color: #dc2626; font-size: 12px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-title { font-weight: 600; color: var(--text, inherit); }
+.row-brief { display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; font-size: 12px; text-align: left; }
+.row-brief .k { color: var(--muted); flex: 0 0 auto; min-width: 48px; }
+.row-text { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+.row-pre {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 8px;
+  background: rgba(127, 127, 127, 0.08);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
 .detail-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; margin-bottom: 12px; }
 .detail-head h3 { margin: 0 0 4px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
@@ -304,4 +438,11 @@ h4 { margin: 16px 0 8px; font-size: 13px; }
 }
 .badge-warn { background: rgba(217, 119, 6, 0.15); color: #d97706; }
 .badge-muted { background: rgba(100, 116, 139, 0.15); color: #64748b; }
+.wf-output { display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+.wf-output .k { color: var(--muted); margin-right: 8px; min-width: 56px; display: inline-block; vertical-align: top; }
+.wf-conclusion, .wf-evidence, .kv-item, .wf-field { display: flex; align-items: flex-start; gap: 4px; }
+.wf-field .out-pre, .wf-evidence .out-pre { flex: 1; margin: 0; }
+.out-pre { white-space: pre-wrap; word-break: break-word; background: rgba(127, 127, 127, 0.08); border: 1px solid var(--border); border-radius: 6px; padding: 8px; max-height: 260px; overflow: auto; }
+.raw-out { margin-top: 4px; }
+.raw-out summary { cursor: pointer; color: var(--primary); font-size: 12px; margin-bottom: 4px; }
 </style>

@@ -6,6 +6,7 @@ import json
 import zipfile
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 import hmac
 
@@ -42,11 +43,18 @@ from app.schemas import (
 from app.services.capabilities import ensure_name_ownership, normalize_cap_name, to_capability_out
 from app.services.marketplace import resolve_capability
 from app.services.workflow_triggers import gitlab_trigger_input
+from app.services.workflow_tokens import (
+    TRIGGER_TOKEN_HEADER,
+    ensure_trigger_token,
+    get_trigger_token,
+    rotate_trigger_token,
+)
 from app.services import workflow_cancel
 from app.services.workflows import (
     execute_workflow,
     extract_run_meta,
     load_workflow_definition,
+    public_trigger_config,
     resume_workflow,
     validate_definition,
     workflow_validation_report,
@@ -113,6 +121,7 @@ async def create_workflow(data: WorkflowCreate, db: DbSession, user: CurrentUser
     )
     db.add(cap)
     await db.flush()
+    await _sync_webhook_token(db, cap.name, data.workflow, user_id=user.id)
     info = get_storage().save(cap.id, f"{cap.name}-{cap.version}.zip", io.BytesIO(pkg))
     db.add(CapabilityArtifact(capability_id=cap.id, filename=f"{cap.name}-{cap.version}.zip", **info))
     await db.commit()
@@ -174,6 +183,34 @@ async def workflow_templates():
     ]
 
 
+async def _sync_webhook_token(db, capability_name: str, workflow: dict, *, user_id: str = "") -> str:
+    """工作流声明 webhook 触发时确保后端有令牌；非 webhook 返回空串。"""
+    trig = (workflow or {}).get("trigger") or {}
+    if not isinstance(trig, dict) or str(trig.get("type") or "") != "webhook":
+        return ""
+    return await ensure_trigger_token(
+        db,
+        capability_name,
+        legacy_token=str(trig.get("token") or ""),
+        updated_by=user_id,
+    )
+
+
+def _trigger_token_out(cap: Capability, token: str = "") -> dict[str, Any]:
+    trig = (_load_workflow(cap).get("trigger") or {}) if cap.artifacts else {}
+    ttype = str(trig.get("type") or "") if isinstance(trig, dict) else ""
+    return {
+        "type": ttype,
+        "token": token,
+        "header": TRIGGER_TOKEN_HEADER,
+        "path": (
+            f"/api/runtime/workflows/{quote(cap.name, safe='')}/trigger"
+            if ttype == "webhook"
+            else ""
+        ),
+    }
+
+
 @router.get("/workflows/{cap_id}/definition")
 async def workflow_definition(cap_id: str, db: DbSession, user: CurrentUser):
     """读取工作流定义（画布数据）。草稿仅作者/管理员；正式版按可见性。"""
@@ -182,10 +219,41 @@ async def workflow_definition(cap_id: str, db: DbSession, user: CurrentUser):
         await _require_workflow_owner(db, cap, user)
     elif not can_view(cap, user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权限查看该能力")
+    workflow = _load_workflow(cap)
+    if isinstance(workflow, dict) and isinstance(workflow.get("trigger"), dict):
+        workflow["trigger"] = public_trigger_config(workflow["trigger"])
     return {
         "capability": to_capability_out(cap, author_name=cap.author.username if cap.author else ""),
-        "workflow": _load_workflow(cap),
+        "workflow": workflow,
     }
+
+
+@router.get("/workflows/{cap_id}/trigger-token")
+async def workflow_trigger_token(cap_id: str, db: DbSession, user: CurrentUser):
+    """读取后端管理的 Webhook 触发令牌（仅可编辑者可见，不随工作流定义下发）。"""
+    cap = await _get_workflow_cap(db, cap_id)
+    await _require_workflow_owner(db, cap, user)
+    workflow = _load_workflow(cap)
+    token = await _sync_webhook_token(db, cap.name, workflow, user_id=user.id)
+    if token:
+        await db.commit()
+    return _trigger_token_out(cap, token)
+
+
+@router.post("/workflows/{cap_id}/trigger-token/rotate")
+async def rotate_workflow_trigger_token(cap_id: str, db: DbSession, user: CurrentUser):
+    """重置 Webhook 触发令牌（仅可编辑者；旧令牌立即失效）。"""
+    cap = await _get_workflow_cap(db, cap_id)
+    await _require_workflow_owner(db, cap, user)
+    workflow = _load_workflow(cap)
+    trig = workflow.get("trigger") or {}
+    if str(trig.get("type") or "") != "webhook":
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "该工作流未启用 Webhook 触发"
+        )
+    token = await rotate_trigger_token(db, cap.name, updated_by=user.id)
+    await db.commit()
+    return _trigger_token_out(cap, token)
 
 
 @router.put("/workflows/{cap_id}", response_model=CapabilityOut)
@@ -200,6 +268,7 @@ async def update_workflow(cap_id: str, data: WorkflowUpdate, db: DbSession, user
     pkg = _workflow_zip(data.workflow)
     from app.services.packages import extract_readme_text
 
+    await _sync_webhook_token(db, cap.name, data.workflow, user_id=user.id)
     filename = f"{cap.name}-{cap.version}-draft.zip"
     info = get_storage().save(cap.id, filename, io.BytesIO(pkg))
     db.add(
@@ -421,6 +490,42 @@ async def list_workflow_executions(
     return [_to_out(ex, cap) for ex in rows]
 
 
+@router.get("/runtime/workflows/{name}/trigger-token")
+async def runtime_workflow_trigger_token(name: str, db: DbSession, user: CurrentUser):
+    """读取已发布工作流的 Webhook 触发令牌（M2M：服务令牌需 runtime/admin scope）。
+
+    供其它后端项目（如工单系统）在运行时拉取触发令牌，避免把明文令牌写进
+    配置文件或工作流包；普通用户令牌仍按工作流运行权限校验。
+    """
+    from app.services.service_tokens import is_service_token, require_service_scope
+
+    cap = await db.scalar(
+        select(Capability)
+        .options(selectinload(Capability.artifacts))
+        .where(
+            Capability.name == name,
+            Capability.type == "workflow",
+            Capability.status == "published",
+        )
+    )
+    if cap is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"工作流 {name} 不存在或未发布")
+    if is_service_token(user):
+        require_service_scope(user, "runtime", "admin")
+    else:
+        await require_workflow_run(user, cap, db)
+    workflow = _load_workflow(cap)
+    trig = workflow.get("trigger") or {}
+    if not isinstance(trig, dict) or str(trig.get("type") or "") != "webhook":
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "该工作流未启用 Webhook 触发"
+        )
+    token = await _sync_webhook_token(db, cap.name, workflow, user_id=user.id)
+    if token:
+        await db.commit()
+    return _trigger_token_out(cap, token)
+
+
 @router.post("/runtime/workflows/{name}/trigger", response_model=WorkflowExecutionOut)
 async def trigger_workflow(name: str, request: Request, db: DbSession):
     """webhook / GitLab 触发：按 workflow.json 的 `trigger` 校验并映射入参。"""
@@ -448,7 +553,13 @@ async def trigger_workflow(name: str, request: Request, db: DbSession):
     if ttype == "gitlab":
         input_data = await gitlab_trigger_input(db, trig, headers, body)
     elif ttype == "webhook":
-        token = str(trig.get("token") or "")
+        token = await get_trigger_token(db, cap.name)
+        if not token:
+            legacy = str(trig.get("token") or "").strip()
+            if legacy:
+                # 存量能力包：把旧 workflow.json 里的 token 迁到后端一次
+                token = await ensure_trigger_token(db, cap.name, legacy_token=legacy)
+                await db.commit()
         provided = headers.get("x-workflow-token") or ""
         if not token or not hmac.compare_digest(token, provided):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "无效的 X-Workflow-Token")

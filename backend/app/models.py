@@ -579,6 +579,20 @@ class CapabilityCollaborator(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
+class WorkflowTriggerToken(Base):
+    """工作流 Webhook 触发令牌（按逻辑能力名跨版本共享；密文存库，后端生成/轮换）。"""
+
+    __tablename__ = "workflow_trigger_tokens"
+
+    capability_name: Mapped[str] = mapped_column(String(255), primary_key=True)
+    token_ciphertext: Mapped[str] = mapped_column(Text, default="")
+    updated_by: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class Trigger(Base):
     """独立触发器：source（何时/什么事件）→ target（agent/workflow）→ delivery。"""
 

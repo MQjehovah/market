@@ -12,16 +12,16 @@ import ConfirmActionModal from './ConfirmActionModal.vue'
 const SCOPE_LABELS = {
   gateway: '能力网关',
   sync: '目录同步',
-  runtime: '运行时（当前调不通）',
+  runtime: '运行时',
   admin: '管理（不会升权）'
 }
 const PRIMARY_SCOPES = [
   { key: 'gateway', label: '能力网关', desc: '经连接器网关调用已加入的能力' },
-  { key: 'sync', label: '目录同步', desc: '拉取能力目录，给 Agent 或 CI 用' }
+  { key: 'sync', label: '目录同步', desc: '拉取能力目录，给 Agent 或 CI 用' },
+  { key: 'runtime', label: '运行时', desc: '读取工作流触发令牌等运行时接口（触发令牌接口要求 runtime 或 admin）' }
 ]
 const EXTRA_SCOPES = [
-  { key: 'runtime', label: '运行时', desc: '勾了也不会调通 /api/runtime，服务令牌会被拒绝' },
-  { key: 'admin', label: '管理', desc: '不会把绑定账号变成管理员，管理接口仍看账号角色' }
+  { key: 'admin', label: '管理', desc: '不会把绑定账号变成管理员，部分 /api/runtime 接口要求 admin' }
 ]
 
 const tokens = ref([])

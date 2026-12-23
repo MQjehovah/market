@@ -118,3 +118,77 @@ async def test_gitlab_trigger_route(client, publisher_headers, admin_headers):
     body = r.json()
     assert body["state"] == "succeeded", body
     assert body["outputs"]["end"]["result"] == "demo/api!12:"
+
+
+def _webhook_workflow() -> dict:
+    return {
+        "name": "wh-demo",
+        "trigger": {"type": "webhook"},
+        "nodes": [
+            {"id": "start", "type": "start", "params": {"fields": ["ticket_id"]}},
+            {"id": "echo", "type": "template", "params": {"template": "ticket:${start.ticket_id}"}},
+            {"id": "end", "type": "end", "params": {"outputs": {"result": "${echo.text}"}}},
+        ],
+        "edges": [{"from": "start", "to": "echo"}, {"from": "echo", "to": "end"}],
+    }
+
+
+async def _service_token(client, admin_headers, scopes):
+    import uuid
+
+    r = await client.post(
+        "/api/admin/service-tokens",
+        headers=admin_headers,
+        json={"name": f"wf-{uuid.uuid4().hex[:8]}", "scopes": scopes},
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["token"]
+
+
+@pytest.mark.asyncio
+async def test_webhook_trigger_token_runtime_service_token(
+    client, publisher_headers, admin_headers
+):
+    name = "wh-demo"
+    await _publish(client, publisher_headers, admin_headers, name, _webhook_workflow())
+
+    # 服务令牌缺 runtime/admin scope → 403
+    sync_token = await _service_token(client, admin_headers, ["sync"])
+    r = await client.get(
+        f"/api/runtime/workflows/{name}/trigger-token",
+        headers={"Authorization": f"Bearer {sync_token}"},
+    )
+    assert r.status_code == 403
+
+    # 服务令牌（runtime scope）可读取后端管理的随机令牌
+    svc_token = await _service_token(client, admin_headers, ["runtime"])
+    r = await client.get(
+        f"/api/runtime/workflows/{name}/trigger-token",
+        headers={"Authorization": f"Bearer {svc_token}"},
+    )
+    assert r.status_code == 200, r.text
+    info = r.json()
+    assert info["type"] == "webhook"
+    assert info["header"] == "X-Workflow-Token"
+    assert info["path"] == f"/api/runtime/workflows/{name}/trigger"
+    assert info["token"] and len(info["token"]) >= 32
+
+    # 用拉取到的令牌触发成功
+    r = await client.post(
+        info["path"],
+        headers={"X-Workflow-Token": info["token"]},
+        json={"input": {"ticket_id": "215261"}},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["outputs"]["end"]["result"] == "ticket:215261"
+
+    # 工作流作者（普通用户）也可读取同一令牌
+    r = await client.get(
+        f"/api/runtime/workflows/{name}/trigger-token", headers=publisher_headers
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["token"] == info["token"]
+
+    # 未登录 → 401
+    r = await client.get(f"/api/runtime/workflows/{name}/trigger-token")
+    assert r.status_code == 401

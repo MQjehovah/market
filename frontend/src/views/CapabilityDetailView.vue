@@ -554,6 +554,14 @@ async function loadRunMeta() {
   }
 }
 
+function execBrief(ex) {
+  const out = execEndOut(ex)
+  if (out.conclusion) return String(out.conclusion).split('\n')[0].slice(0, 100)
+  if (out.skip_reason) return `跳过：${out.skip_reason}`
+  if (out.poll_reason) return `跳过：${out.poll_reason}`
+  return ex?.error ? String(ex.error).slice(0, 100) : ''
+}
+
 async function loadExecutions() {
   if (!cap.value) return
   try {
@@ -2352,6 +2360,7 @@ onMounted(() => {
                     }"
                   >{{ ex.state }}</span>
                   <span class="muted" style="font-size: 12px">{{ formatDate(ex.updated_at) }}</span>
+                  <span v-if="execBrief(ex)" class="run-exec-brief">{{ execBrief(ex) }}</span>
                 </div>
                 <div v-if="!runExecutions.length" class="muted" style="font-size: 12px">暂无运行记录</div>
               </div>

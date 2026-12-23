@@ -1,0 +1,582 @@
+{
+  "name": "bms-ticket-auto",
+  "display_name": "工单自动预检",
+  "description": "BMS 运维工单自动只读取证与预检工作流包：由 rosiwit-cloud 自动生成运维工单时通过 webhook 触发（带 ticket_id），读取工单与评论，按机型分流并自动诊断 Skywalker 50 与 Titan810。工作流按机型直接登录设备终端，下载/解压故障当天的模块日志并按故障时间窗切片，同时检索知识库，交给 LLM 给出只读预检结论、证据与下一步建议；全程不修改工单状态、不写评论、不下发任何控制命令，便于跑测回复质量与在 Market 前端监控输出。",
+  "version": "0.6.0",
+  "presentation": {
+    "mode": "auto"
+  },
+  "display": {
+    "title": "工单 {ticket_id} · {label}",
+    "fields": [
+      {
+        "key": "conclusion",
+        "label": "结论"
+      },
+      {
+        "key": "skip_reason",
+        "label": "跳过原因"
+      },
+      {
+        "key": "evidence",
+        "label": "取证"
+      },
+      {
+        "key": "next_steps",
+        "label": "下一步建议"
+      },
+      {
+        "key": "log_summary",
+        "label": "日志摘要"
+      },
+      {
+        "key": "suggested_status",
+        "label": "建议状态"
+      }
+    ]
+  },
+  "on_error": "fail",
+  "timeout_seconds": 900,
+  "trigger": {
+    "type": "webhook",
+    "token": "bms-ticket-auto-webhook-token",
+    "enabled": true,
+    "input": {
+      "ticket_id": "",
+      "logs": "",
+      "force": false,
+      "dry_run": true,
+      "source": "rosiwit_cloud_event",
+      "cloud_base_url": ""
+    }
+  },
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "params": {
+        "fields": [
+          {
+            "key": "ticket_id",
+            "label": "工单号",
+            "type": "text",
+            "required": false,
+            "placeholder": "由 rosiwit-cloud 建单触发时传入的 BMS 数字工单 ID"
+          },
+          {
+            "key": "cloud_base_url",
+            "label": "云环境地址 / 区域（可选）",
+            "type": "text",
+            "required": false,
+            "placeholder": "rosiwit-cloud 地址或区域别名（cn / na / eu / sg / test / https://test.rosiwit.com）；留空按能力包 CLOUD_API_BASE_URL 或默认国内云"
+          },
+          {
+            "key": "logs",
+            "label": "日志（可选）",
+            "type": "text",
+            "required": false,
+            "placeholder": "已经拿到的日志文本（可选；留空则由工作流按机型远程登录设备下载并解压日志文件：50 用 /opt/xzrobot/logs，810 用 /userdata/xzrobot/logs）"
+          },
+          {
+            "key": "force",
+            "label": "强制预检",
+            "type": "boolean",
+            "required": false,
+            "placeholder": "已有 AI 评论时也继续预检"
+          },
+          {
+            "key": "dry_run",
+            "label": "仅预检（只读）",
+            "type": "boolean",
+            "required": false,
+            "default": true,
+            "placeholder": "只做只读取证和结论，不写评论、不改状态、不下发控制命令（本工作流固定只读）"
+          },
+          {
+            "key": "source",
+            "label": "触发来源",
+            "type": "text",
+            "required": false,
+            "placeholder": "rosiwit_cloud_event / manual"
+          }
+        ]
+      },
+      "position": {
+        "x": 40,
+        "y": 300
+      }
+    },
+    {
+      "id": "poll",
+      "type": "code",
+      "params": {
+        "language": "python",
+        "timeout_seconds": 120,
+        "inputs": {
+          "ticket_id": "{{#start.ticket_id#}}",
+          "force": "{{#start.force#}}",
+          "dry_run": "{{#start.dry_run#}}",
+          "cloud_base_url": "{{#start.cloud_base_url#}}"
+        },
+        "code": "\nimport json\n\n\ndef main(ticket_id=\"\", force=False, dry_run=True, cloud_base_url=\"\"):\n    \"\"\"只接受外部触发传入的 ticket_id，不再主动轮询 BMS。\"\"\"\n    tid = str(ticket_id or \"\").strip()\n    base = str(cloud_base_url or \"\").strip()\n    if tid:\n        return {\n            \"selected\": True,\n            \"ticket_id\": tid,\n            \"cloud_base_url\": base,\n            \"reason\": \"webhook\",\n        }\n    return {\n        \"selected\": False,\n        \"ticket_id\": \"\",\n        \"cloud_base_url\": base,\n        \"reason\": \"ticket_id_missing（请由 rosiwit-cloud 建单触发或在表单填写 ticket_id）\",\n    }\n"
+      },
+      "timeout_seconds": 150,
+      "position": {
+        "x": 260,
+        "y": 300
+      }
+    },
+    {
+      "id": "has_ticket",
+      "type": "if-else",
+      "params": {
+        "conditions": [
+          {
+            "left": "{{#poll.result.selected#}}",
+            "operator": "eq",
+            "right": "True"
+          }
+        ]
+      },
+      "position": {
+        "x": 500,
+        "y": 300
+      }
+    },
+    {
+      "id": "no_ticket_note",
+      "type": "template",
+      "params": {
+        "template": "跳过本轮自动预检：{{#poll.result.reason#}}"
+      },
+      "position": {
+        "x": 720,
+        "y": 620
+      }
+    },
+    {
+      "id": "ticket",
+      "type": "mcp",
+      "capability": "rosiwit-cloud-ticket",
+      "timeout_seconds": 120,
+      "params": {
+        "op": "call",
+        "tool": "get_ticket",
+        "args": {
+          "ticket_id": "{{#poll.result.ticket_id#}}",
+          "base_url": "{{#poll.result.cloud_base_url#}}"
+        }
+      },
+      "position": {
+        "x": 720,
+        "y": 200
+      }
+    },
+    {
+      "id": "comments_before",
+      "type": "mcp",
+      "capability": "rosiwit-cloud-ticket",
+      "timeout_seconds": 120,
+      "params": {
+        "op": "call",
+        "tool": "list_ticket_comments",
+        "args": {
+          "ticket_id": "{{#poll.result.ticket_id#}}",
+          "current": 1,
+          "size": 20,
+          "base_url": "{{#poll.result.cloud_base_url#}}"
+        }
+      },
+      "position": {
+        "x": 940,
+        "y": 200
+      }
+    },
+    {
+      "id": "assess",
+      "type": "code",
+      "params": {
+        "language": "python",
+        "inputs": {
+          "ticket": "{{#ticket.result#}}",
+          "comments": "{{#comments_before.result#}}",
+          "force": "{{#start.force#}}",
+          "dry_run": "{{#start.dry_run#}}",
+          "ticket_id": "{{#poll.result.ticket_id#}}"
+        },
+        "code": "\nimport json\nimport re\n\nMARKERS = (\"【AI\", \"【故障\", \"【根因\", \"【诊断\", \"【处置\", \"【验证\")\n\n\ndef _as_dict(value):\n    if isinstance(value, dict):\n        return value\n    if isinstance(value, str):\n        try:\n            parsed = json.loads(value)\n            return parsed if isinstance(parsed, dict) else {}\n        except Exception:\n            return {}\n    return {}\n\n\ndef _detect_family(product_id, text=\"\"):\n    raw = (str(product_id or \"\") + \" \" + str(text or \"\")).upper()\n    compact = re.sub(r\"[^A-Z0-9]\", \"\", raw)\n    if any(k in compact for k in (\"TITAN810\", \"T810\", \"TITAN\")):\n        return \"810\", \"Titan810\"\n    if any(k in compact for k in (\"SC50\", \"SW50\", \"SKYWALKER50\", \"GT\")):\n        return \"50\", \"Skywalker 50\"\n    return \"other\", \"未识别\"\n\n\ndef main(ticket, comments, force=False, dry_run=True, ticket_id=\"\"):\n    t = _as_dict(ticket)\n    c = _as_dict(comments)\n    ok = t.get(\"success\", True) is not False\n    try:\n        status = int(t.get(\"status\"))\n    except Exception:\n        status = 0\n    device_id = str(t.get(\"deviceId\") or \"\")\n    faults = t.get(\"faultList\") or []\n    ids = []\n    for candidate in [t.get(\"productId\")] + [f.get(\"productId\") for f in faults if isinstance(f, dict)]:\n        value = str(candidate or \"\").strip()\n        if value and value not in ids:\n            ids.append(value)\n    text = \" \".join(str(t.get(k) or \"\") for k in (\"name\", \"description\", \"code\"))\n    product_id = \" \".join(ids).strip() or str(t.get(\"productId\") or \"\")\n    family, label = _detect_family(product_id, text)\n\n    existing = False\n    comment_items = c.get(\"comments\") or c.get(\"records\") or []\n    for item in comment_items:\n        if not isinstance(item, dict):\n            continue\n        body = str(item.get(\"content\") or \"\").strip()\n        if len(body) >= 20 and any(marker in body[:40] for marker in MARKERS):\n            existing = True\n            break\n\n    can_process = True\n    reason = \"\"\n    if not ok:\n        can_process = False\n        reason = \"工单详情读取失败：\" + str(t.get(\"error\") or t.get(\"returnMsg\") or \"未知错误\")\n    elif existing and not force:\n        can_process = False\n        reason = \"工单已有 AI 评论，跳过防重复\"\n    elif status not in (1, 2) and not (force and status == 5):\n        can_process = False\n        reason = \"工单状态 \" + str(status) + \" 不自动预检\"\n\n    return {\n        \"ticket_id\": str(t.get(\"id\") or ticket_id or \"\"),\n        \"status\": status,\n        \"status_name\": str(t.get(\"statusName\") or \"\"),\n        \"code\": str(t.get(\"code\") or \"\"),\n        \"name\": str(t.get(\"name\") or \"\"),\n        \"description\": str(t.get(\"description\") or \"\"),\n        \"device_id\": device_id,\n        \"product_id\": product_id,\n        \"family\": family,\n        \"label\": label,\n        \"supported\": family in (\"50\", \"810\"),\n        \"existing_ai_comment\": existing,\n        \"comment_count\": len(comment_items),\n        \"can_process\": can_process,\n        \"reason\": reason,\n        \"fault_summary\": json.dumps(faults, ensure_ascii=False)[:4000],\n        \"fault_count\": len(faults),\n    }\n"
+      },
+      "position": {
+        "x": 1160,
+        "y": 200
+      }
+    },
+    {
+      "id": "can_process",
+      "type": "if-else",
+      "params": {
+        "conditions": [
+          {
+            "left": "{{#assess.result.can_process#}}",
+            "operator": "eq",
+            "right": "True"
+          }
+        ]
+      },
+      "position": {
+        "x": 1380,
+        "y": 200
+      }
+    },
+    {
+      "id": "assess_skip_note",
+      "type": "template",
+      "params": {
+        "template": "跳过工单 {{#poll.result.ticket_id#}}：{{#assess.result.reason#}}"
+      },
+      "position": {
+        "x": 1600,
+        "y": 500
+      }
+    },
+    {
+      "id": "is_target",
+      "type": "if-else",
+      "params": {
+        "logic": "or",
+        "conditions": [
+          {
+            "left": "{{#assess.result.family#}}",
+            "operator": "eq",
+            "right": "50"
+          },
+          {
+            "left": "{{#assess.result.family#}}",
+            "operator": "eq",
+            "right": "810"
+          }
+        ]
+      },
+      "position": {
+        "x": 1600,
+        "y": 200
+      }
+    },
+    {
+      "id": "fetch_logs",
+      "type": "code",
+      "params": {
+        "language": "python",
+        "timeout_seconds": 120,
+        "inputs": {
+          "device_id": "{{#assess.result.device_id#}}",
+          "product_id": "{{#assess.result.product_id#}}",
+          "family": "{{#assess.result.family#}}",
+          "fault_summary": "{{#assess.result.fault_summary#}}",
+          "ticket": "{{#ticket.result#}}",
+          "logs": "{{#start.logs#}}"
+        },
+        "code": "\nimport asyncio\nimport base64\nimport gzip\nimport json\nimport os\nimport re\nimport time\nfrom datetime import datetime, timedelta, timezone\n\nWS_BASE = (\n    os.getenv(\"DEVICE_TERMINAL_WS_BASE\")\n    or os.getenv(\"WS_BASE_URL\")\n    or \"wss://dev.xzrobot.com:10000\"\n)\nWINDOW_BEFORE_MINUTES = 10\nWINDOW_AFTER_MINUTES = 5\nTOTAL_MAX_CHARS = 30000\nFETCH_TIMEOUT = 75.0\nTZ_CN = timezone(timedelta(hours=8))\n\nPROFILES = {\n    \"50\": {\n        \"label\": \"Skywalker 50\",\n        \"root\": \"/opt/xzrobot/logs\",\n        \"modules\": (\"xzrobot_app2\", \"xzrobot_driver2\", \"xzrobot_gateway2\"),\n        \"password\": \"xzyz2022!\",\n        \"caps\": {\n            \"xzrobot_app2\": 16000,\n            \"xzrobot_driver2\": 5000,\n            \"xzrobot_gateway2\": 9000,\n        },\n    },\n    \"810\": {\n        \"label\": \"Titan810\",\n        \"root\": \"/userdata/xzrobot/logs\",\n        \"modules\": (\"titan_app\", \"driver\", \"dock\", \"perception\", \"navigation\"),\n        \"password\": \"titan@810\",\n        \"caps\": {\n            \"titan_app\": 12000,\n            \"driver\": 5000,\n            \"dock\": 5000,\n            \"perception\": 4000,\n            \"navigation\": 4000,\n        },\n    },\n}\n\n_DT_RE = re.compile(r\"(\\d{4})-(\\d{2})-(\\d{2})[ T](\\d{2}):(\\d{2}):(\\d{2})\")\n_LINE_TS_RE = re.compile(\n    r\"^\\s*\\[?(\\d{4})-(\\d{2})-(\\d{2})[ T](\\d{2}):(\\d{2}):(\\d{2})\"\n)\n_ANSI_RE = re.compile(r\"\\x1b\\[[0-9;?]*[ -/]*[@-~]\")\n_PROMPT_RE = re.compile(r\"(?:^|\\n)[^\\n]*[#$]\\s*$\")\n\n\ndef _detect_family(family, product_id):\n    fam = str(family or \"\").strip().lower()\n    if fam in PROFILES:\n        return fam\n    raw = re.sub(r\"[^A-Z0-9]\", \"\", str(product_id or \"\").upper())\n    if any(k in raw for k in (\"TITAN810\", \"T810\", \"TITAN\")):\n        return \"810\"\n    if any(k in raw for k in (\"SC50\", \"SW50\", \"SKYWALKER50\", \"GT\")):\n        return \"50\"\n    return \"\"\n\n\ndef _term_user(family):\n    keys = (\n        (\"TERM_USERNAME_810\", \"DEVICE_TERM_USERNAME_810\", \"TERM_USERNAME\", \"DEVICE_TERM_USERNAME\")\n        if family == \"810\"\n        else (\"TERM_USERNAME_50\", \"DEVICE_TERM_USERNAME_50\", \"TERM_USERNAME\", \"DEVICE_TERM_USERNAME\")\n    )\n    for key in keys:\n        value = os.getenv(key)\n        if value:\n            return value\n    return \"xzrobot\"\n\n\ndef _term_password(family, profile):\n    keys = (\n        (\"TERM_PASSWORD_810\", \"DEVICE_TERM_PASSWORD_810\", \"TERM_PASSWORD\", \"DEVICE_TERM_PASSWORD\")\n        if family == \"810\"\n        else (\"TERM_PASSWORD_50\", \"DEVICE_TERM_PASSWORD_50\", \"TERM_PASSWORD\", \"DEVICE_TERM_PASSWORD\")\n    )\n    for key in keys:\n        value = os.getenv(key)\n        if value:\n            return value\n    return profile[\"password\"]\n\n\ndef _parse_dt(text):\n    s = str(text or \"\").strip()\n    m = _DT_RE.search(s)\n    if not m:\n        return None\n    dt = None\n    try:\n        dt = datetime.fromisoformat(s[m.start():].replace(\"Z\", \"+00:00\"))\n    except Exception:\n        dt = None\n    if dt is None:\n        try:\n            dt = datetime(*(int(x) for x in m.groups()))\n        except Exception:\n            return None\n    if dt.tzinfo is not None:\n        dt = dt.astimezone(TZ_CN).replace(tzinfo=None)\n    return dt\n\n\ndef _scan_times(obj, out, include_create=False):\n    if isinstance(obj, dict):\n        for key, value in obj.items():\n            low = str(key).lower()\n            if low in (\"happentime\", \"occurtime\", \"faulttime\") and value:\n                out.append(str(value))\n            elif include_create and low == \"createtime\" and value:\n                out.append(str(value))\n            elif isinstance(value, (dict, list)):\n                _scan_times(value, out, include_create)\n    elif isinstance(obj, list):\n        for item in obj:\n            _scan_times(item, out, include_create)\n\n\ndef _collect_times(happen_times, fault_summary, ticket=None):\n    raw = []\n    if isinstance(happen_times, (list, tuple)):\n        raw.extend(str(x) for x in happen_times if x)\n    elif isinstance(happen_times, str) and happen_times.strip():\n        raw.append(happen_times.strip())\n    parsed_sources = []\n    for source in (fault_summary, ticket):\n        if not source:\n            continue\n        if isinstance(source, str):\n            try:\n                parsed_sources.append(json.loads(source))\n            except Exception:\n                pass\n        else:\n            parsed_sources.append(source)\n    for item in parsed_sources:\n        _scan_times(item, raw)\n    if not raw:\n        for item in parsed_sources:\n            _scan_times(item, raw, include_create=True)\n    dates = {}\n    for value in raw:\n        dt = _parse_dt(value)\n        if dt is None:\n            continue\n        key = dt.strftime(\"%Y-%m-%d\")\n        if key not in dates:\n            dates[key] = [dt, dt]\n        else:\n            if dt < dates[key][0]:\n                dates[key][0] = dt\n            if dt > dates[key][1]:\n                dates[key][1] = dt\n    return dates\n\n\ndef _has_prompt(text):\n    return bool(_PROMPT_RE.search(str(text or \"\")[-400:]))\n\n\nasync def _fetch_from_device(device_id, specs, profile, family):\n    import websockets\n\n    url = f\"{WS_BASE.rstrip('/')}/connect/{device_id}\"\n    term_user = _term_user(family)\n    term_pass = _term_password(family, profile)\n    try:\n        async with websockets.connect(\n            url,\n            ping_interval=20,\n            ping_timeout=10,\n            close_timeout=5,\n            max_size=16 * 1024 * 1024,\n            open_timeout=15,\n        ) as ws:\n            try:\n                first = await asyncio.wait_for(ws.recv(), timeout=12)\n            except Exception as exc:\n                return {\"text\": \"\", \"error\": \"连接设备终端超时或失败：%s\" % exc}\n            if isinstance(first, str):\n                try:\n                    msg = json.loads(first)\n                except Exception:\n                    msg = {}\n                if msg.get(\"type\") != \"login\":\n                    return {\"text\": \"\", \"error\": \"设备终端握手异常：%s\" % str(first)[:120]}\n                if msg.get(\"err\"):\n                    code = msg.get(\"err\")\n                    reason = {1: \"设备离线\", 2: \"终端会话已满\"}.get(code, \"err=%s\" % code)\n                    return {\"text\": \"\", \"error\": \"设备终端不可用：%s\" % reason}\n            else:\n                return {\"text\": \"\", \"error\": \"设备终端未返回 login 消息\"}\n\n            buf = bytearray()\n\n            async def wait_for(needles, timeout):\n                low = [n.lower() for n in needles]\n                end = time.monotonic() + timeout\n                while True:\n                    text = buf.decode(\"utf-8\", \"replace\")\n                    lowered = text.lower()\n                    if any(n in lowered for n in low):\n                        return text\n                    remain = end - time.monotonic()\n                    if remain <= 0:\n                        return text\n                    try:\n                        m = await asyncio.wait_for(ws.recv(), timeout=min(0.5, remain))\n                    except asyncio.TimeoutError:\n                        continue\n                    if isinstance(m, str):\n                        continue\n                    if m and m[0] == 0:\n                        buf.extend(m[1:])\n                    else:\n                        buf.extend(m)\n\n            text = await wait_for([\"用户名\", \"login:\", \"username\", \"user:\"], 10)\n            low = text.lower()\n            if not any(x in low for x in (\"用户名\", \"login:\", \"username\", \"user:\")):\n                return {\"text\": \"\", \"error\": \"等待设备登录提示超时\"}\n            await ws.send(b\"\\x00\" + term_user.encode(\"utf-8\") + b\"\\n\")\n            buf.clear()\n            text = await wait_for([\"密码\", \"password:\"], 10)\n            if \"密码\" not in text and \"password:\" not in text.lower():\n                return {\"text\": \"\", \"error\": \"等待设备密码提示超时\"}\n            await ws.send(b\"\\x00\" + term_pass.encode(\"utf-8\") + b\"\\n\")\n            buf.clear()\n            login_text = \"\"\n            deadline = time.monotonic() + 15\n            while time.monotonic() < deadline:\n                login_text = buf.decode(\"utf-8\", \"replace\")\n                low = login_text.lower()\n                if (\n                    \"login incorrect\" in low\n                    or \"authentication failure\" in low\n                    or \"permission denied\" in low\n                    or \"登录错误\" in login_text\n                    or \"登录失败\" in login_text\n                ):\n                    return {\"text\": \"\", \"error\": \"设备终端登录失败（用户名或密码错误）\"}\n                if _has_prompt(_ANSI_RE.sub(\"\", login_text)):\n                    break\n                try:\n                    m = await asyncio.wait_for(ws.recv(), timeout=0.5)\n                except asyncio.TimeoutError:\n                    continue\n                except Exception as exc:\n                    return {\"text\": \"\", \"error\": \"读取设备登录响应失败：%s\" % exc}\n                if isinstance(m, str):\n                    continue\n                if m and m[0] == 0:\n                    buf.extend(m[1:])\n                else:\n                    buf.extend(m)\n            if not _has_prompt(_ANSI_RE.sub(\"\", login_text)):\n                return {\"text\": \"\", \"error\": \"设备终端登录超时\"}\n\n            try:\n                await ws.send(b\"\\x00stty -echo\\n\")\n            except Exception:\n                pass\n            await asyncio.sleep(0.5)\n            while True:\n                try:\n                    await asyncio.wait_for(ws.recv(), timeout=0.15)\n                except Exception:\n                    break\n            buf.clear()\n\n            root = profile[\"root\"]\n            parts = []\n            for mod, date in specs:\n                parts.append(\n                    'f={root}/{mod}/_{date}; '\n                    'if [ -f \"$f\" ]; then '\n                    'echo \"@@LOGFILE_BEG\"\"IN {mod} {date}@@\"; '\n                    'gzip -c \"$f\" | base64; '\n                    'echo \"@@LOGFILE_E\"\"ND {mod} {date}@@\"; '\n                    'else echo \"@@LOGFILE_MIS\"\"SING {mod} {date}@@\"; fi'.format(\n                        root=root, mod=mod, date=date\n                    )\n                )\n            cmd = \"; \".join(parts) + '; echo \"@@LOGFETCH_D\"\"ONE@@\"'\n            await ws.send(b\"\\x00\" + cmd.encode(\"utf-8\") + b\"\\n\")\n\n            raw = bytearray()\n            unacked = 0\n            deadline = time.monotonic() + FETCH_TIMEOUT\n            done = False\n            while time.monotonic() < deadline and not done:\n                try:\n                    m = await asyncio.wait_for(ws.recv(), timeout=0.5)\n                except asyncio.TimeoutError:\n                    continue\n                except Exception as exc:\n                    return {\"text\": \"\", \"error\": \"读取设备日志时连接中断：%s\" % exc}\n                if isinstance(m, str):\n                    continue\n                unacked += len(m)\n                if m and m[0] == 0:\n                    raw.extend(m[1:])\n                else:\n                    raw.extend(m)\n                if unacked > 4096:\n                    try:\n                        await ws.send(json.dumps({\"type\": \"ack\", \"ack\": unacked}))\n                    except Exception:\n                        pass\n                    unacked = 0\n                if b\"@@LOGFETCH_DONE@@\" in raw:\n                    done = True\n            text = raw.decode(\"utf-8\", \"replace\")\n            if not done:\n                return {\"text\": text, \"error\": \"下载设备日志超时（>%ss）\" % int(FETCH_TIMEOUT)}\n            return {\"text\": text, \"error\": \"\"}\n    except Exception as exc:\n        return {\"text\": \"\", \"error\": \"连接设备终端失败：%s: %s\" % (type(exc).__name__, exc)}\n\n\ndef _tail_excerpt(text, max_chars):\n    if len(text) <= max_chars:\n        return text\n    cut = text[-max_chars:]\n    idx = cut.find(\"\\n\")\n    if 0 <= idx < max(1, len(cut) // 4):\n        return cut[idx + 1:]\n    return cut\n\n\ndef _clip_excerpt(text, max_chars):\n    if len(text) <= max_chars:\n        return text\n    marker = \"\\n...[日志过长，已省略中间部分]...\\n\"\n    keep = max_chars - len(marker)\n    if keep <= 100:\n        return text[:max_chars]\n    head = keep // 3\n    tail = keep - head\n    return text[:head] + marker + text[-tail:]\n\n\ndef _slice_log_window(content, start_dt, end_dt, max_chars):\n    lines = content.splitlines()\n    selected = []\n    inside = False\n    for line in lines:\n        m = _LINE_TS_RE.match(line)\n        if m:\n            try:\n                dt = datetime(*(int(x) for x in m.groups()))\n                inside = start_dt <= dt <= end_dt\n            except Exception:\n                inside = False\n        if inside:\n            selected.append(line)\n    if selected:\n        text = \"\\n\".join(selected)\n        mode = \"时间窗\"\n    else:\n        text = _tail_excerpt(content, max_chars)\n        mode = \"尾部（未命中时间窗）\"\n    return _clip_excerpt(text, max_chars), mode, len(selected)\n\n\ndef main(device_id=\"\", product_id=\"\", family=\"\", happen_times=None, fault_summary=\"\", ticket=None, logs=\"\"):\n    device_id = str(device_id or \"\").strip()\n    product_id = str(product_id or \"\").strip()\n    fam = _detect_family(family, product_id)\n    profile = PROFILES.get(fam)\n    base = {\n        \"ok\": False,\n        \"source\": \"none\",\n        \"family\": fam or \"other\",\n        \"label\": profile[\"label\"] if profile else \"未识别\",\n        \"log_root\": profile[\"root\"] if profile else \"\",\n        \"modules\": list(profile[\"modules\"]) if profile else [],\n        \"device_id\": device_id,\n        \"product_id\": product_id,\n        \"dates\": [],\n        \"files\": [],\n        \"missing\": [],\n        \"summary\": \"\",\n        \"note\": \"\",\n        \"excerpt\": \"\",\n        \"excerpt_chars\": 0,\n    }\n    caller_logs = str(logs or \"\").strip()\n    if caller_logs:\n        excerpt = caller_logs[:TOTAL_MAX_CHARS]\n        base.update({\n            \"ok\": True,\n            \"source\": \"caller\",\n            \"summary\": \"使用调用方提供的日志文本（未重复远程下载）\",\n            \"note\": \"\",\n            \"excerpt\": excerpt,\n            \"excerpt_chars\": len(excerpt),\n        })\n        return base\n    if not device_id:\n        base.update({\n            \"summary\": \"缺少设备号（deviceId），未下载设备日志\",\n            \"note\": \"缺少 deviceId\",\n        })\n        return base\n    if not profile:\n        base.update({\n            \"summary\": \"未识别机型，未下载设备日志\",\n            \"note\": \"未识别机型：family/product_id 未识别为 Skywalker 50 或 Titan810\",\n        })\n        return base\n\n    dates_map = _collect_times(happen_times, fault_summary, ticket)\n    if not dates_map:\n        base.update({\n            \"summary\": \"未找到故障发生时间（happenTime），未下载设备日志\",\n            \"note\": \"缺少 happenTime\",\n        })\n        return base\n\n    date_list = sorted(dates_map.keys())[:3]\n    modules = profile[\"modules\"]\n    specs = []\n    for date in date_list:\n        for mod in modules:\n            specs.append((mod, date))\n    try:\n        fetched = asyncio.run(_fetch_from_device(device_id, specs, profile, fam))\n    except Exception as exc:\n        fetched = {\"text\": \"\", \"error\": \"下载设备日志异常：%s: %s\" % (type(exc).__name__, exc)}\n    raw_text = fetched.get(\"text\") or \"\"\n    error = fetched.get(\"error\") or \"\"\n\n    files_meta = []\n    missing = []\n    sections = []\n    for mod, date in specs:\n        path = f\"{profile['root']}/{mod}/_{date}\"\n        if f\"@@LOGFILE_MISSING {mod} {date}@@\" in raw_text:\n            missing.append({\"module\": mod, \"date\": date, \"path\": path, \"reason\": \"当天日志文件不存在\"})\n            continue\n        begin = f\"@@LOGFILE_BEGIN {mod} {date}@@\"\n        end = f\"@@LOGFILE_END {mod} {date}@@\"\n        i = raw_text.find(begin)\n        j = raw_text.find(end, i + len(begin)) if i >= 0 else -1\n        if i < 0 or j < 0:\n            if raw_text:\n                missing.append({\n                    \"module\": mod,\n                    \"date\": date,\n                    \"path\": path,\n                    \"reason\": \"返回内容缺少文件标记\",\n                })\n            continue\n        body = raw_text[i + len(begin):j]\n        b64 = re.sub(r\"[^A-Za-z0-9+/=]\", \"\", body)\n        try:\n            content_bytes = gzip.decompress(base64.b64decode(b64))\n            content = _ANSI_RE.sub(\"\", content_bytes.decode(\"utf-8\", \"replace\"))\n        except Exception as exc:\n            missing.append({\n                \"module\": mod,\n                \"date\": date,\n                \"path\": path,\n                \"reason\": \"解压/解码失败：%s\" % exc,\n            })\n            continue\n        size = len(content_bytes)\n        lines_count = len(content.splitlines())\n        start_dt = dates_map[date][0] - timedelta(minutes=WINDOW_BEFORE_MINUTES)\n        end_dt = dates_map[date][1] + timedelta(minutes=WINDOW_AFTER_MINUTES)\n        cap = profile[\"caps\"].get(mod, 8000)\n        excerpt, mode, matched = _slice_log_window(content, start_dt, end_dt, cap)\n        sections.append(\n            \"### 设备日志文件 %s/_%s（完整文件 %s 字节 / %s 行；提取方式：%s %s~%s）\\n%s\"\n            % (\n                mod,\n                date,\n                size,\n                lines_count,\n                mode,\n                start_dt.strftime(\"%H:%M:%S\"),\n                end_dt.strftime(\"%H:%M:%S\"),\n                excerpt,\n            )\n        )\n        files_meta.append({\n            \"module\": mod,\n            \"date\": date,\n            \"path\": path,\n            \"bytes\": size,\n            \"lines\": lines_count,\n            \"downloaded\": True,\n            \"excerpt_mode\": mode,\n            \"window_matched_lines\": matched,\n            \"excerpt_chars\": len(excerpt),\n        })\n\n    base[\"dates\"] = date_list\n    base[\"missing\"] = missing\n    if files_meta:\n        names = \"、\".join(\"%s/_%s(%sB)\" % (f[\"module\"], f[\"date\"], f[\"bytes\"]) for f in files_meta)\n        summary = \"已从设备 %s 下载 %d 个日志文件（%s，日志根 %s）：%s\" % (\n            device_id, len(files_meta), profile[\"label\"], profile[\"root\"], names\n        )\n        if missing:\n            summary += \"；缺失 %d 个\" % len(missing)\n        header = \"设备日志摘要：%s\\n\" % summary\n        excerpt_text = (header + \"\\n\\n\".join(sections))[:TOTAL_MAX_CHARS]\n        base.update({\n            \"ok\": True,\n            \"source\": \"device\",\n            \"files\": files_meta,\n            \"summary\": summary[:1200],\n            \"note\": error[:500],\n            \"excerpt\": excerpt_text,\n            \"excerpt_chars\": len(excerpt_text),\n        })\n    else:\n        summary = \"未能从设备 %s 下载到日志文件\" % device_id\n        if error:\n            summary += \"：\" + error\n        elif missing:\n            summary += \"：当天日志文件均不存在\"\n        base.update({\n            \"summary\": summary[:1200],\n            \"note\": (error or (\"当天日志文件均不存在\" if missing else \"未获取到设备日志\"))[:500],\n        })\n    return base\n"
+      },
+      "timeout_seconds": 150,
+      "position": {
+        "x": 1820,
+        "y": -160
+      }
+    },
+    {
+      "id": "is810",
+      "type": "if-else",
+      "params": {
+        "conditions": [
+          {
+            "left": "{{#assess.result.family#}}",
+            "operator": "eq",
+            "right": "810"
+          }
+        ]
+      },
+      "position": {
+        "x": 1680,
+        "y": 140
+      }
+    },
+    {
+      "id": "conclude_50",
+      "type": "llm",
+      "timeout_seconds": 300,
+      "params": {
+        "temperature": 0.2,
+        "system": "你是 BMS 设备工单的只读预检助手，负责 Skywalker 50（XZ-SC50/XZ-SW50，RK3588 + Ubuntu 18.04 + ROS melodic）工单的日志诊断。工作流已直接登录设备、按故障时间窗下载并切片日志，你只根据工单、故障摘要、设备日志摘录和知识库参考片段分析。\n\n诊断规则（提炼自 xzrobot-log-diagnosis）：\n1. 先做日志完整度自检：拿到了哪些日志（app/driver/gateway）、时间窗、缺失项，以及盲区和置信度；只有单份日志或时间不重叠时要降低置信度。\n2. 日志优先级：app（xzrobot_app2）> 导航（xzrobot_navigaiton）> driver（xzrobot_driver2/xzrobot_chassis/lora_driver）；必须交叉验证，不得仅凭单份日志下绝对结论。\n3. 先排除人工介入：关注 app 日志的 Switch Control Mode；长时手动（≥1 分钟）或 3~6 秒急速抖动。\n4. 故障信号：app 的 Trigger Fault 故障码、Nav Result、业务阶段节点；driver 物理动作回报；导航异常文本/时间空档。同一码值多义，必须看紧跟的下一行，例如 Nav Result=-4 要看下一行是 Map Station Cannot Reach!（回桩不可达）、Path Start Point Cannot Reach!（任务路径，多可自愈）、Suck Path 等；次数多少不等于严重度。\n5. 回桩/对桩失败：用案例前窗口的 Reach Map Station! 出现情况分型（从未出现=A；最后出现距故障>10分钟=A′；≤10分钟=B，关注 Lora Station List、Reserve Timeout、Dock Timeout、0x2040002B~32 前置拒绝）。\n6. 原则：状态字段要还原物理来源与触发时机；通讯正常≠没问题；日志空白/时间空档可能是故障信号；“日志里没有”≠“没发生”（先判日志是否完整）；异常行少不等于可忽略；低频/唯一行要关注。每条关键结论尽量附时间戳+原始日志片段；证据不足标【推断】/【待验证】并给出已排除项、待确认清单。知识库片段只作排查参考，不能当作设备日志或恢复证据。\n\n输出要求：只输出一个 JSON 对象，不要 Markdown 代码块，格式：\n{\"comment\":\"中文预检结论\",\"status\":6,\"evidence\":[\"关键事实1\"],\"next_steps\":[\"下一步建议1\"]}\n- comment 以【AI工单预检】开头，包含：结论先行（问题可能出在哪一层/是否与客户描述一致）、日志完整度与取证（尽量带时间戳和原始日志片段）、根本原因或候选、已排除项、下一步建议与待确认清单。\n- status 只允许 3 或 6：只有日志明确证明故障已恢复/任务正常完成才用 3（已完成）；需要继续观察、补充日志或人工介入一律用 6（问题分析）。\n- 没有日志时写“当前未获取到设备日志”并说明缺什么；不要编造未出现在日志摘录中的内容、故障码或设备状态；不要声称已经修改工单状态、写评论或下发控制命令。",
+        "prompt": "工单号：{{#poll.result.ticket_id#}}\n机型：{{#assess.result.label#}}（Skywalker 50 诊断规则 xzrobot-log-diagnosis，deviceId={{#assess.result.device_id#}}，productId={{#assess.result.product_id#}}）\n当前状态：{{#assess.result.status#}} {{#assess.result.status_name#}}\n工单详情：\n{{#ticket.result#}}\n\n故障摘要：\n{{#assess.result.fault_summary#}}\n\n已有评论：\n{{#comments_before.result#}}\n\n知识库参考片段（可能为空或未配置）：\n{{#kb.hits#}}\n\n设备日志获取情况：\n{{#fetch_logs.result.summary#}}\n日志根与模块：{{#fetch_logs.result.log_root#}} / {{#fetch_logs.result.modules#}}\n日志文件清单：{{#fetch_logs.result.files#}}\n缺失文件：{{#fetch_logs.result.missing#}}\n说明：{{#fetch_logs.result.note#}}\n\n设备日志摘录（已从设备下载并按故障时间窗切片，可能为空）：\n{{#fetch_logs.result.excerpt#}}\n\n请给出只读预检结论与下一步建议。本次为只读预检，不会写回工单、不会改状态、不会写评论。"
+      },
+      "position": {
+        "x": 1820,
+        "y": 40
+      }
+    },
+    {
+      "id": "conclude_810",
+      "type": "llm",
+      "timeout_seconds": 300,
+      "params": {
+        "temperature": 0.2,
+        "system": "你是 BMS 设备工单的只读预检助手，负责 Titan810（XZ-TITAN810/T810，RK3588 + Ubuntu 22.04 + ROS humble）工单的日志诊断。Titan810 数据与日志根为 /userdata/xzrobot/logs，默认 app 中转日志 titan_app，常见模块还有 driver、dock、perception、navigation、titan_chassis、slam 等。工作流已直接登录设备、按故障时间窗下载并切片日志，你只根据工单、故障摘要、设备日志摘录和知识库参考片段分析。\n\n诊断规则（提炼自设备运维取证规范）：\n1. 时间锚定：证据对齐工单 happenTime；先说明日志完整度（拿到哪些模块、时间窗、缺失项）与盲区；窗口未命中时明确写“时间窗无命中/负结果”，不要凭空推断根因；当前实时状态≠故障时刻证据。\n2. 日志优先级：titan_app（业务与故障码）> navigation/dock/perception/slam（执行、定位、对桩、感知）> driver/titan_chassis（物理动作与底盘）；多模块交叉验证，不得仅凭单份日志或客户描述定性。日志空白/时间空档本身也可能是信号。\n3. 故障信号：围绕工单 faultList 和 happenTime，先看 app 的故障码/告警行/任务阶段时序，再对照相关模块异常行、错误码、时间空档和物理状态回报；同一故障可能“传染”出次生码，先找源头；异常行少不等于可忽略，低频/唯一行要关注；“日志里没有”≠“没发生”（先判日志是否完整）。\n4. 对桩/回桩：Titan810 对桩看 supplyState∈{1,2,3} 或 supplyEngaged（已对桩供电），不要只看 is_charge；is_charge=true 且 dock=false 一般是手动充电（非工作站对桩）。若日志未包含影子/状态信息，只能建议后续人工核对，不要伪造当前值。robotMode：IDLE/TASK/PAUSE/FAULT/MAP/OTA/FACTORY；control_mode：MANUAL/AUTO。\n5. 禁止编造未出现在日志摘录中的内容、故障码或设备状态；每条关键结论尽量附时间戳+原始日志片段；证据不足标【推断】/【待验证】并给出已排除项、待确认清单。知识库片段只作排查参考，不能当作设备日志或恢复证据。\n\n输出要求：只输出一个 JSON 对象，不要 Markdown 代码块，格式：\n{\"comment\":\"中文预检结论\",\"status\":6,\"evidence\":[\"关键事实1\"],\"next_steps\":[\"下一步建议1\"]}\n- comment 以【AI工单预检】开头，包含：结论先行（问题可能出在哪一层/是否与客户描述一致）、日志完整度与取证（尽量带时间戳和原始日志片段）、根本原因或候选、已排除项、下一步建议与待确认清单。\n- status 只允许 3 或 6：只有日志明确证明故障已恢复/任务正常完成才用 3（已完成）；需要继续观察、补充日志或人工介入一律用 6（问题分析）。\n- 没有日志时写“当前未获取到设备日志”并说明缺什么；不要编造未出现在日志摘录中的内容、故障码或设备状态；不要声称已经修改工单状态、写评论或下发控制命令。",
+        "prompt": "工单号：{{#poll.result.ticket_id#}}\n机型：{{#assess.result.label#}}（Titan810 诊断规则，deviceId={{#assess.result.device_id#}}，productId={{#assess.result.product_id#}}）\n当前状态：{{#assess.result.status#}} {{#assess.result.status_name#}}\n工单详情：\n{{#ticket.result#}}\n\n故障摘要：\n{{#assess.result.fault_summary#}}\n\n已有评论：\n{{#comments_before.result#}}\n\n知识库参考片段（可能为空或未配置）：\n{{#kb.hits#}}\n\n设备日志获取情况：\n{{#fetch_logs.result.summary#}}\n日志根与模块：{{#fetch_logs.result.log_root#}} / {{#fetch_logs.result.modules#}}\n日志文件清单：{{#fetch_logs.result.files#}}\n缺失文件：{{#fetch_logs.result.missing#}}\n说明：{{#fetch_logs.result.note#}}\n\n设备日志摘录（已从设备下载并按故障时间窗切片，可能为空）：\n{{#fetch_logs.result.excerpt#}}\n\n请给出只读预检结论与下一步建议。本次为只读预检，不会写回工单、不会改状态、不会写评论。"
+      },
+      "position": {
+        "x": 1820,
+        "y": 240
+      }
+    },
+    {
+      "id": "diagnosis_text",
+      "type": "variable_aggregator",
+      "params": {
+        "mode": "first",
+        "variables": [
+          "{{#conclude_50.text#}}",
+          "{{#conclude_810.text#}}"
+        ]
+      },
+      "position": {
+        "x": 1980,
+        "y": 140
+      }
+    },
+    {
+      "id": "parse",
+      "type": "code",
+      "params": {
+        "language": "python",
+        "inputs": {
+          "text": "{{#diagnosis_text.result#}}"
+        },
+        "code": "\nimport json\nimport re\n\nMARKERS = (\"【AI\", \"【故障\", \"【根因\", \"【诊断\", \"【处置\", \"【验证\")\n\n\ndef main(text):\n    raw = str(text or \"\").strip()\n    data = {}\n    match = re.search(r\"\\{[\\s\\S]*\\}\", raw)\n    if match:\n        try:\n            parsed = json.loads(match.group(0))\n            if isinstance(parsed, dict):\n                data = parsed\n        except Exception:\n            data = {}\n    comment = str(data.get(\"comment\") or \"\").strip()\n    try:\n        status = int(data.get(\"status\", 6))\n    except Exception:\n        status = 6\n    if status not in (3, 6):\n        status = 6\n    evidence = data.get(\"evidence\") if isinstance(data.get(\"evidence\"), list) else []\n    next_steps = data.get(\"next_steps\") if isinstance(data.get(\"next_steps\"), list) else []\n    if not evidence and isinstance(data.get(\"evidence\"), str):\n        evidence = [data.get(\"evidence\")]\n    if not next_steps and isinstance(data.get(\"next_steps\"), str):\n        next_steps = [data.get(\"next_steps\")]\n    fallback_reason = \"\"\n    if not comment:\n        if raw and not raw.startswith(\"{\"):\n            comment = raw\n            status = 6\n        else:\n            comment = \"【AI工单预检】自动预检未形成可写回结论，已转问题分析，请人工补充日志后继续处理。\"\n            status = 6\n            fallback_reason = \"empty_llm_output\"\n    if not any(marker in comment[:40] for marker in MARKERS):\n        comment = \"【AI工单预检】\" + comment\n    return {\n        \"comment\": comment[:4000],\n        \"status\": status,\n        \"evidence\": evidence[:20],\n        \"next_steps\": next_steps[:20],\n        \"fallback_reason\": fallback_reason,\n    }\n"
+      },
+      "position": {
+        "x": 2040,
+        "y": 100
+      }
+    },
+    {
+      "id": "handoff",
+      "type": "template",
+      "params": {
+        "template": "【AI工单预检】本单设备为 {{#assess.result.label#}}（产品 {{#assess.result.product_id#}}），未识别为 Skywalker 50 或 Titan810。只读预检未自动下载日志，建议转问题分析，人工核对机型后处理。"
+      },
+      "position": {
+        "x": 1820,
+        "y": 360
+      }
+    },
+    {
+      "id": "evidence",
+      "type": "code",
+      "params": {
+        "language": "python",
+        "inputs": {
+          "ticket": "{{#ticket.result#}}",
+          "comments": "{{#comments_before.result#}}",
+          "assess": "{{#assess.result#}}",
+          "parse": "{{#parse.result#}}",
+          "handoff": "{{#handoff.text#}}",
+          "logs": "{{#start.logs#}}",
+          "kb": "{{#kb.hits#}}",
+          "fetch_logs": "{{#fetch_logs.result#}}"
+        },
+        "code": "\nimport json\n\n\ndef _as_dict(value):\n    if isinstance(value, dict):\n        return value\n    if isinstance(value, str):\n        try:\n            parsed = json.loads(value)\n            return parsed if isinstance(parsed, dict) else {}\n        except Exception:\n            return {}\n    return {}\n\n\ndef _kb_items(kb):\n    if isinstance(kb, dict):\n        hits = kb.get(\"hits\")\n        return hits if isinstance(hits, list) else [], str(kb.get(\"note\") or \"\")\n    if isinstance(kb, list):\n        return kb, \"\"\n    return [], \"\"\n\n\ndef _fault_items(assess):\n    raw = assess.get(\"fault_summary\")\n    if isinstance(raw, list):\n        return raw\n    if isinstance(raw, str):\n        try:\n            parsed = json.loads(raw)\n            return parsed if isinstance(parsed, list) else []\n        except Exception:\n            return []\n    return []\n\n\ndef main(ticket, comments, assess, parse=None, handoff=\"\", logs=\"\", kb=None, fetch_logs=None):\n    t = _as_dict(ticket)\n    c = _as_dict(comments)\n    a = _as_dict(assess)\n    p = _as_dict(parse)\n    f = _as_dict(fetch_logs)\n    conclusion = str(p.get(\"comment\") or handoff or \"\").strip()\n    suggested = p.get(\"status\")\n    if suggested not in (3, 6):\n        suggested = 6\n    items = c.get(\"comments\") or c.get(\"records\") or []\n    faults = _fault_items(a)\n    lines = [\n        \"工单：%s（%s）\" % (a.get(\"ticket_id\") or t.get(\"id\") or \"\", a.get(\"code\") or t.get(\"code\") or \"\"),\n        \"机型：%s（family=%s，deviceId=%s，productId=%s）\" % (\n            a.get(\"label\") or \"未识别\",\n            a.get(\"family\") or \"other\",\n            a.get(\"device_id\") or t.get(\"deviceId\") or \"\",\n            a.get(\"product_id\") or t.get(\"productId\") or \"\",\n        ),\n        \"工单当前状态：%s %s\" % (a.get(\"status\") or \"\", a.get(\"status_name\") or \"\"),\n        \"已有评论数：%s\" % len(items),\n        \"故障数：%s\" % (a.get(\"fault_count\") or 0),\n    ]\n    if faults:\n        lines.append(\"故障清单：\")\n        for fault in faults[:10]:\n            if isinstance(fault, dict):\n                parts = [\n                    str(fault.get(\"faultCode\") or \"\").strip(),\n                    str(fault.get(\"faultName\") or \"\").strip(),\n                    str(fault.get(\"faultContent\") or \"\").strip(),\n                ]\n                summary = \" \".join(x for x in parts if x)\n                when = str(fault.get(\"happenTime\") or fault.get(\"createTime\") or \"\").strip()\n                lines.append(\"- %s%s\" % (summary or \"未命名故障\", (\" @\" + when) if when else \"\"))\n            else:\n                lines.append(\"- \" + str(fault)[:300])\n    elif a.get(\"fault_summary\"):\n        lines.append(\"故障摘要：\" + str(a.get(\"fault_summary\"))[:2000])\n    kb_hits, kb_note = _kb_items(kb)\n    if kb_hits:\n        lines.append(\"知识库命中（%s 条，仅供参考）：\" % len(kb_hits))\n        for item in kb_hits[:5]:\n            if isinstance(item, dict):\n                title = str(item.get(\"title\") or \"\")\n                snippet = str(item.get(\"content\") or \"\").replace(\"\\n\", \" \")[:200]\n                lines.append(\"- %s：%s\" % (title or \"未命名\", snippet))\n            else:\n                lines.append(\"- \" + str(item)[:200])\n    elif kb_note:\n        lines.append(\"知识库：未命中（%s）\" % kb_note[:200])\n    log_summary = str(f.get(\"summary\") or \"\").strip()\n    log_source = str(f.get(\"source\") or \"\").strip()\n    log_excerpt = str(f.get(\"excerpt\") or \"\").strip()\n    log_files = f.get(\"files\") if isinstance(f.get(\"files\"), list) else []\n    log_missing = f.get(\"missing\") if isinstance(f.get(\"missing\"), list) else []\n    log_root = str(f.get(\"log_root\") or \"\").strip()\n    log_modules = f.get(\"modules\") if isinstance(f.get(\"modules\"), list) else []\n    if log_summary:\n        lines.append(\"设备日志：\" + log_summary[:1000])\n    if log_root or log_modules:\n        lines.append(\n            \"取证路径：%s（模块：%s）\"\n            % (log_root or \"调用方日志\", \"、\".join(str(m) for m in log_modules) or \"无\")\n        )\n    if log_source == \"device\" and log_files:\n        lines.append(\"已下载日志文件（%s 个）：\" % len(log_files))\n        for item in log_files[:10]:\n            if isinstance(item, dict):\n                lines.append(\n                    \"- %s（%s 字节 / %s 行，%s，摘录 %s 字符）\"\n                    % (\n                        item.get(\"path\") or \"\",\n                        item.get(\"bytes\"),\n                        item.get(\"lines\"),\n                        item.get(\"excerpt_mode\") or \"\",\n                        item.get(\"excerpt_chars\"),\n                    )\n                )\n    if log_missing:\n        lines.append(\"缺失日志：%s\" % \"；\".join(\n            \"%s（%s）\" % (m.get(\"path\") or \"\", m.get(\"reason\") or \"\")\n            for m in log_missing if isinstance(m, dict)\n        )[:500])\n    if log_excerpt:\n        lines.append(\"设备日志摘录：\" + log_excerpt[:2000])\n    elif logs:\n        lines.append(\"调用方日志：\" + str(logs)[:2000])\n    lines.append(\"预检结论：\" + conclusion)\n    lines.append(\"建议状态：%s（本次为只读预检，未写回工单、未改状态、未写评论）\" % suggested)\n    return {\n        \"ticket_id\": a.get(\"ticket_id\") or str(t.get(\"id\") or \"\"),\n        \"family\": a.get(\"family\") or \"other\",\n        \"label\": a.get(\"label\") or \"未识别\",\n        \"device_id\": a.get(\"device_id\") or t.get(\"deviceId\") or \"\",\n        \"product_id\": a.get(\"product_id\") or t.get(\"productId\") or \"\",\n        \"status\": a.get(\"status\"),\n        \"status_name\": a.get(\"status_name\") or \"\",\n        \"fault_count\": a.get(\"fault_count\") or 0,\n        \"fault_summary\": a.get(\"fault_summary\") or \"\",\n        \"conclusion\": conclusion,\n        \"suggested_status\": suggested,\n        \"evidence_lines\": lines,\n        \"evidence_text\": \"\\n\".join(lines),\n        \"llm_evidence\": p.get(\"evidence\") or [],\n        \"next_steps\": p.get(\"next_steps\") or [],\n        \"kb_hit_count\": len(kb_hits),\n        \"kb_hits\": [\n            {\n                \"title\": str(item.get(\"title\") or \"\") if isinstance(item, dict) else \"\",\n                \"score\": item.get(\"score\") if isinstance(item, dict) else None,\n                \"source\": str(item.get(\"source\") or \"\") if isinstance(item, dict) else \"\",\n                \"preview\": str(item.get(\"content\") or \"\")[:400] if isinstance(item, dict) else str(item)[:400],\n            }\n            for item in kb_hits[:5]\n        ],\n        \"kb_note\": kb_note,\n        \"log_source\": log_source,\n        \"log_summary\": log_summary,\n        \"log_files\": log_files,\n        \"log_missing\": log_missing,\n        \"log_root\": log_root,\n        \"log_modules\": log_modules,\n        \"log_excerpt_chars\": len(log_excerpt),\n        \"read_only\": True,\n        \"write_back\": False,\n    }\n"
+      },
+      "position": {
+        "x": 2260,
+        "y": 240
+      }
+    },
+    {
+      "id": "end",
+      "type": "end",
+      "params": {
+        "outputs": {
+          "ticket_id": "{{#poll.result.ticket_id#}}",
+          "cloud_base_url": "{{#poll.result.cloud_base_url#}}",
+          "selected": "{{#poll.result.selected#}}",
+          "family": "{{#assess.result.family#}}",
+          "label": "{{#assess.result.label#}}",
+          "device_id": "{{#assess.result.device_id#}}",
+          "product_id": "{{#assess.result.product_id#}}",
+          "status": "{{#assess.result.status#}}",
+          "status_name": "{{#assess.result.status_name#}}",
+          "fault_count": "{{#assess.result.fault_count#}}",
+          "fault_summary": "{{#assess.result.fault_summary#}}",
+          "can_process": "{{#assess.result.can_process#}}",
+          "conclusion": "{{#evidence.result.conclusion#}}",
+          "evidence": "{{#evidence.result.evidence_text#}}",
+          "evidence_lines": "{{#evidence.result.evidence_lines#}}",
+          "suggested_status": "{{#evidence.result.suggested_status#}}",
+          "llm_evidence": "{{#evidence.result.llm_evidence#}}",
+          "next_steps": "{{#evidence.result.next_steps#}}",
+          "read_only": "{{#evidence.result.read_only#}}",
+          "write_back": "{{#evidence.result.write_back#}}",
+          "skip_reason": "{{#assess.result.reason#}}",
+          "poll_reason": "{{#poll.result.reason#}}",
+          "kb_hit_count": "{{#evidence.result.kb_hit_count#}}",
+          "kb_note": "{{#evidence.result.kb_note#}}",
+          "log_source": "{{#evidence.result.log_source#}}",
+          "log_summary": "{{#evidence.result.log_summary#}}",
+          "log_files": "{{#evidence.result.log_files#}}",
+          "log_root": "{{#evidence.result.log_root#}}",
+          "log_modules": "{{#evidence.result.log_modules#}}",
+          "log_excerpt_chars": "{{#evidence.result.log_excerpt_chars#}}"
+        }
+      },
+      "position": {
+        "x": 2480,
+        "y": 240
+      }
+    },
+    {
+      "id": "kb",
+      "type": "knowledge-retrieval",
+      "timeout_seconds": 120,
+      "params": {
+        "query": "{{#assess.result.label#}} {{#assess.result.name#}} {{#assess.result.description#}} 故障排查",
+        "top_k": 5
+      },
+      "position": {
+        "x": 1560,
+        "y": -120
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e_start_poll",
+      "from": "start",
+      "to": "poll"
+    },
+    {
+      "id": "e_poll_has_ticket",
+      "from": "poll",
+      "to": "has_ticket"
+    },
+    {
+      "id": "e_has_ticket_true",
+      "from": "has_ticket",
+      "to": "ticket",
+      "condition": "true"
+    },
+    {
+      "id": "e_has_ticket_false",
+      "from": "has_ticket",
+      "to": "no_ticket_note",
+      "condition": "false"
+    },
+    {
+      "id": "e_ticket_comments",
+      "from": "ticket",
+      "to": "comments_before"
+    },
+    {
+      "id": "e_comments_assess",
+      "from": "comments_before",
+      "to": "assess"
+    },
+    {
+      "id": "e_assess_can_process",
+      "from": "assess",
+      "to": "can_process"
+    },
+    {
+      "id": "e_can_process_true",
+      "from": "can_process",
+      "to": "is_target",
+      "condition": "true"
+    },
+    {
+      "id": "e_can_process_false",
+      "from": "can_process",
+      "to": "assess_skip_note",
+      "condition": "false"
+    },
+    {
+      "id": "e_is_target_kb",
+      "from": "is_target",
+      "to": "kb",
+      "condition": "true"
+    },
+    {
+      "id": "e_is_target_fetch_logs",
+      "from": "is_target",
+      "to": "fetch_logs",
+      "condition": "true"
+    },
+    {
+      "id": "e_is_target_false",
+      "from": "is_target",
+      "to": "handoff",
+      "condition": "false"
+    },
+    {
+      "id": "e_kb_is810",
+      "from": "kb",
+      "to": "is810"
+    },
+    {
+      "id": "e_fetch_logs_is810",
+      "from": "fetch_logs",
+      "to": "is810"
+    },
+    {
+      "id": "e_is810_true",
+      "from": "is810",
+      "to": "conclude_810",
+      "condition": "true"
+    },
+    {
+      "id": "e_is810_false",
+      "from": "is810",
+      "to": "conclude_50",
+      "condition": "false"
+    },
+    {
+      "id": "e_conclude_50_diag",
+      "from": "conclude_50",
+      "to": "diagnosis_text"
+    },
+    {
+      "id": "e_conclude_810_diag",
+      "from": "conclude_810",
+      "to": "diagnosis_text"
+    },
+    {
+      "id": "e_diag_parse",
+      "from": "diagnosis_text",
+      "to": "parse"
+    },
+    {
+      "id": "e_parse_evidence",
+      "from": "parse",
+      "to": "evidence"
+    },
+    {
+      "id": "e_handoff_evidence",
+      "from": "handoff",
+      "to": "evidence"
+    },
+    {
+      "id": "e_evidence_end",
+      "from": "evidence",
+      "to": "end"
+    },
+    {
+      "id": "e_no_ticket_end",
+      "from": "no_ticket_note",
+      "to": "end"
+    },
+    {
+      "id": "e_assess_skip_end",
+      "from": "assess_skip_note",
+      "to": "end"
+    }
+  ]
+}

@@ -349,6 +349,63 @@ def normalize_start_fields(fields: Any) -> list[dict[str, Any]]:
     return out
 
 
+def extract_display_config(definition: dict[str, Any]) -> dict[str, Any]:
+    """提取 workflow.json 顶层的展示声明（运行列表/详情如何展示 end 输出）。
+
+    结构（全部可选）::
+
+        "display": {
+          "title": "工单 {ticket_id} · {label}",
+          "fields": [
+            {"key": "conclusion", "label": "结论"},
+            {"key": "evidence", "label": "取证", "format": "pre"}
+          ]
+        }
+
+    未声明时返回空 dict，由消费方回退到原始 JSON 展示。
+    """
+    raw = definition.get("display") if isinstance(definition, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    fields: list[dict[str, str]] = []
+    for item in raw.get("fields") or []:
+        if isinstance(item, str) and item.strip():
+            key = item.strip()
+            fields.append({"key": key, "label": key, "format": "auto"})
+        elif isinstance(item, dict) and str(item.get("key") or "").strip():
+            key = str(item["key"]).strip()
+            fmt = str(item.get("format") or "auto").strip().lower() or "auto"
+            fields.append(
+                {
+                    "key": key,
+                    "label": str(item.get("label") or key),
+                    "format": fmt,
+                }
+            )
+    title = str(raw.get("title") or "").strip()
+    if not title and not fields:
+        return {}
+    return {"title": title, "fields": fields}
+
+
+def load_workflow_display(cap: Capability) -> dict[str, Any]:
+    """读取工作流能力包内的 display 声明；读不到/解析失败按空配置处理。"""
+    try:
+        return extract_display_config(load_workflow_definition(cap))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def public_trigger_config(trigger: Any) -> dict[str, Any]:
+    """对外返回的 trigger 配置：Webhook 令牌由后端保管，不再随定义下发。"""
+    if not isinstance(trigger, dict):
+        return {}
+    out = dict(trigger)
+    if str(out.get("type") or "") == "webhook":
+        out.pop("token", None)
+    return out
+
+
 def extract_run_meta(definition: dict[str, Any]) -> dict[str, Any]:
     """从 workflow 定义提取"对外运行"元信息：形态 / 输入字段 / 输出 / 触发。"""
     nodes = definition.get("nodes") or []
@@ -385,7 +442,7 @@ def extract_run_meta(definition: dict[str, Any]) -> dict[str, Any]:
         "engine_mode": engine_mode,
         "input_fields": fields,
         "outputs": outputs,
-        "trigger": definition.get("trigger") or {},
+        "trigger": public_trigger_config(definition.get("trigger")),
     }
 
 

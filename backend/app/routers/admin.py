@@ -810,6 +810,25 @@ async def list_obo_calls(
     return {"calls": calls, "count": len(calls)}
 
 
+async def _workflow_display_with_fallback(db: DbSession, cap: Capability | None) -> dict:
+    """取能力包的 display 声明；旧版本没声明时回退到同名最新已发布版本的声明。"""
+    if cap is None:
+        return {}
+    from app.services.workflows import load_workflow_display
+
+    display = load_workflow_display(cap)
+    if display:
+        return display
+    latest = await db.scalar(
+        select(Capability)
+        .options(selectinload(Capability.artifacts))
+        .where(Capability.name == cap.name, Capability.status == "published")
+        .order_by(Capability.created_at.desc())
+        .limit(1)
+    )
+    return load_workflow_display(latest) if latest is not None else {}
+
+
 @router.get("/workflow-executions")
 async def admin_list_workflow_executions(
     db: DbSession,
@@ -837,11 +856,26 @@ async def admin_list_workflow_executions(
     rows = list((await db.scalars(stmt)).all())
     wf_ids = {r.workflow_id for r in rows}
     names: dict[str, str] = {}
+    displays: dict[str, dict] = {}
     if wf_ids:
+        from app.services.workflows import load_workflow_display
+
         caps = list(
-            (await db.scalars(select(Capability).where(Capability.id.in_(wf_ids)))).all()
+            (
+                await db.scalars(
+                    select(Capability)
+                    .options(selectinload(Capability.artifacts))
+                    .where(Capability.id.in_(wf_ids))
+                )
+            ).all()
         )
         names = {c.id: c.name for c in caps}
+        displays = {}
+        for c in caps:
+            d = load_workflow_display(c)
+            if not d:
+                d = await _workflow_display_with_fallback(db, c)
+            displays[c.id] = d
     return {
         "count": len(rows),
         "executions": [
@@ -858,10 +892,30 @@ async def admin_list_workflow_executions(
                 "started_at": r.started_at.isoformat() if getattr(r, "started_at", None) else "",
                 "finished_at": r.finished_at.isoformat() if getattr(r, "finished_at", None) else "",
                 "created_at": r.created_at.isoformat() if r.created_at else "",
+                "display": displays.get(r.workflow_id) or {},
+                "end_outputs": _workflow_end_outputs(r.outputs),
             }
             for r in rows
         ],
     }
+
+
+def _workflow_end_outputs(outputs, max_chars: int = 20000) -> dict:
+    """取 end 节点输出（无 end 节点时退回整份 outputs），字符串字段截断。"""
+    if not isinstance(outputs, dict):
+        return {}
+    end = outputs.get("end") if isinstance(outputs.get("end"), dict) else outputs
+    if not isinstance(end, dict):
+        return {}
+    clipped: dict = {}
+    for k, v in end.items():
+        if isinstance(v, str):
+            clipped[k] = v[:max_chars]
+        elif v is None or isinstance(v, (int, float, bool)):
+            clipped[k] = v
+        else:
+            clipped[k] = v
+    return clipped
 
 
 @router.get("/workflow-executions/summary")
@@ -911,7 +965,16 @@ async def admin_workflow_execution_detail(exec_id: str, db: DbSession, user: Cur
     execution = await db.get(WorkflowExecution, exec_id)
     if execution is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "执行记录不存在")
-    cap = await db.get(Capability, execution.workflow_id)
+    cap = await db.scalar(
+        select(Capability)
+        .options(selectinload(Capability.artifacts))
+        .where(Capability.id == execution.workflow_id)
+    )
     out = _to_out(execution, cap)
+    display = await _workflow_display_with_fallback(db, cap)
     obo = await obo_audit.list_obo_calls(limit=50, execution_id=exec_id)
-    return {"execution": out.model_dump(mode="json"), "obo_calls": obo}
+    return {
+        "execution": out.model_dump(mode="json"),
+        "display": display,
+        "obo_calls": obo,
+    }
