@@ -691,3 +691,137 @@ class OboCall(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), index=True
     )
+
+
+class AgentConversation(Base):
+    """零号员工/专家多轮会话：一个用户与一个市场 Agent 的一段持续对话。"""
+
+    __tablename__ = "agent_conversations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    agent_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("capabilities.id"), index=True
+    )
+    agent_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    agent_version: Mapped[str] = mapped_column(String(50), default="")
+    owner_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    channel: Mapped[str] = mapped_column(String(32), default="web")
+    context: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentMessage(Base):
+    """会话消息：只持久化用户可见的 user/assistant 消息；工具轨迹在 AgentRun/ToolInvocation。"""
+
+    __tablename__ = "agent_messages"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_conversations.id"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(16), default="user")
+    content: Mapped[str] = mapped_column(Text, default="")
+    name: Mapped[str] = mapped_column(String(128), default="")
+    tool_call_id: Mapped[str] = mapped_column(String(128), default="")
+    tool_calls: Mapped[list] = mapped_column(JSON, default=list)
+    run_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    meta: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), index=True
+    )
+
+
+class AgentRun(Base):
+    """一次 Agent 对话运行（可因工具审批暂停并在决定后从检查点恢复）。"""
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_conversations.id"), index=True
+    )
+    agent_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    agent_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    owner_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="running", index=True)
+    # running | waiting_approval | completed | failed | canceled
+    input_text: Mapped[str] = mapped_column(Text, default="")
+    output_text: Mapped[str] = mapped_column(Text, default="")
+    state: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=dict)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ToolPolicy(Base):
+    """工具调用策略：按 Agent（空=全局）+ 工具名（支持 * 通配）决定 allow/deny/require_approval。"""
+
+    __tablename__ = "tool_policies"
+    __table_args__ = (
+        UniqueConstraint("agent_name", "tool_name", name="uq_tool_policy_agent_tool"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    agent_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    tool_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    effect: Mapped[str] = mapped_column(String(24), default="allow")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    risk: Mapped[str] = mapped_column(String(20), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ToolApproval(Base):
+    """高风险工具调用审批单：等待用户在 IM/工作台同意或拒绝后恢复 Agent 运行。"""
+
+    __tablename__ = "tool_approvals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    run_id: Mapped[str] = mapped_column(String(36), ForeignKey("agent_runs.id"), index=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_conversations.id"), index=True
+    )
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    agent_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    agent_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    tool_call_id: Mapped[str] = mapped_column(String(128), default="")
+    tool_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    arguments: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    # pending | approved | rejected | expired
+    comment: Mapped[str] = mapped_column(Text, default="")
+    approver_id: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ToolInvocation(Base):
+    """工具调用审计：每次运行时工具调用（成功/失败/策略拒绝/审批拒绝）一行。"""
+
+    __tablename__ = "tool_invocations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    run_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    conversation_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    agent_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    tool_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    arguments: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(24), default="ok", index=True)
+    # ok | error | denied | rejected | approved
+    result_preview: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)

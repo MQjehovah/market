@@ -1030,3 +1030,110 @@ class WorkflowRunMetaOut(BaseModel):
 class WorkflowRunRequest(BaseModel):
     input: dict[str, Any] = Field(default_factory=dict)
 
+
+class AgentConversationCreate(BaseModel):
+    title: str = Field(default="", max_length=200)
+    channel: str = Field(default="web", max_length=32)
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentConversationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    agent_id: str
+    agent_name: str = ""
+    agent_version: str = ""
+    owner_id: str
+    title: str = ""
+    channel: str = "web"
+    context: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class AgentMessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    conversation_id: str
+    role: str
+    content: str = ""
+    name: str = ""
+    tool_call_id: str = ""
+    run_id: str = ""
+    meta: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime | None = None
+
+
+class AgentConversationDetailOut(BaseModel):
+    conversation: AgentConversationOut
+    messages: list[AgentMessageOut] = Field(default_factory=list)
+
+
+class AgentChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=20000)
+
+
+class ToolApprovalOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    run_id: str
+    conversation_id: str
+    agent_name: str = ""
+    tool_call_id: str = ""
+    tool_name: str = ""
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    status: str
+    comment: str = ""
+    approver_id: str = ""
+    created_at: datetime | None = None
+    decided_at: datetime | None = None
+
+
+class AgentChatOut(BaseModel):
+    conversation_id: str
+    run_id: str = ""
+    status: str
+    output: str = ""
+    tool_calls: int = 0
+    steps: list[dict[str, Any]] = Field(default_factory=list)
+    approvals: list[ToolApprovalOut] = Field(default_factory=list)
+    message_id: str = ""
+
+
+class ToolApprovalDecisionRequest(BaseModel):
+    approved: bool
+    comment: str = Field(default="", max_length=2000)
+
+
+class ToolApprovalDecisionOut(BaseModel):
+    approval: ToolApprovalOut
+    run: AgentChatOut | None = None
+    pending_count: int = 0
+
+
+class ToolPolicyIn(BaseModel):
+    agent_name: str = Field(default="", max_length=255)
+    tool_name: str = Field(min_length=1, max_length=255)
+    effect: Literal["allow", "deny", "require_approval"] = "allow"
+    enabled: bool = True
+    risk: str = Field(default="", max_length=20)
+    description: str = Field(default="", max_length=2000)
+
+
+class ToolPolicyOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    agent_name: str = ""
+    tool_name: str
+    effect: str
+    enabled: bool = True
+    risk: str = ""
+    description: str = ""
+    created_by: str = ""
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+

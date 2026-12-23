@@ -15,6 +15,7 @@ from app.a2a.router import router as a2a_router
 from app.a2a.router import well_known_router
 from app.routers import (
     admin,
+    agent_chat,
     agent_edit,
     assemble,
     auth,
@@ -133,6 +134,8 @@ app.include_router(triggers.router)
 app.include_router(bindings.router)
 app.include_router(capability_auth.router)
 app.include_router(my.router)
+app.include_router(agent_chat.router)
+app.include_router(agent_chat.admin_policy_router)
 app.include_router(agent_edit.router)
 app.include_router(skill_edit.router)
 app.include_router(tool_edit.router)
