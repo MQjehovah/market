@@ -19,6 +19,7 @@ from app.schemas import (
     AgentConversationCreate,
     AgentConversationDetailOut,
     AgentConversationOut,
+    AgentConversationUpdate,
     AgentMessageOut,
     MessageOut,
     ToolApprovalDecisionOut,
@@ -101,6 +102,34 @@ async def list_conversations(name: str, db: DbSession, user: CurrentUser):
     cap = await _resolve_agent(db, user, name)
     rows = await chat_service.list_conversations(db, user, cap)
     return rows
+
+
+@router.patch(
+    "/api/runtime/conversations/{conversation_id}",
+    response_model=AgentConversationOut,
+)
+async def update_conversation(
+    conversation_id: str,
+    data: AgentConversationUpdate,
+    db: DbSession,
+    user: CurrentUser,
+):
+    conversation = await chat_service.update_conversation(
+        db, user, conversation_id, title=data.title
+    )
+    await db.commit()
+    await db.refresh(conversation)
+    return conversation
+
+
+@router.delete(
+    "/api/runtime/conversations/{conversation_id}",
+    response_model=MessageOut,
+)
+async def delete_conversation(conversation_id: str, db: DbSession, user: CurrentUser):
+    await chat_service.delete_conversation(db, user, conversation_id)
+    await db.commit()
+    return MessageOut(message="会话已删除")
 
 
 @router.get(

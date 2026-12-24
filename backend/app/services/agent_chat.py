@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -108,6 +108,43 @@ async def get_conversation(
     if conversation.owner_id != user.id and user.role != "admin":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
     return conversation
+
+
+async def update_conversation(
+    db: AsyncSession,
+    user: User,
+    conversation_id: str,
+    *,
+    title: str | None = None,
+) -> AgentConversation:
+    conversation = await get_conversation(db, user, conversation_id)
+    if conversation.owner_id != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只能修改自己的会话")
+    if title is not None:
+        conversation.title = (title or "").strip()[:255]
+    conversation.updated_at = _utcnow()
+    await db.flush()
+    return conversation
+
+
+async def delete_conversation(
+    db: AsyncSession, user: User, conversation_id: str
+) -> None:
+    conversation = await get_conversation(db, user, conversation_id)
+    if conversation.owner_id != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只能删除自己的会话")
+    await db.execute(
+        delete(ToolApproval).where(ToolApproval.conversation_id == conversation.id)
+    )
+    await db.execute(delete(AgentRun).where(AgentRun.conversation_id == conversation.id))
+    await db.execute(
+        delete(AgentMessage).where(AgentMessage.conversation_id == conversation.id)
+    )
+    await db.execute(
+        delete(ToolInvocation).where(ToolInvocation.conversation_id == conversation.id)
+    )
+    await db.delete(conversation)
+    await db.flush()
 
 
 async def list_messages(

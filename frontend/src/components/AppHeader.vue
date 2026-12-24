@@ -158,6 +158,13 @@ onUnmounted(() => {
             我的能力
           </router-link>
           <router-link
+            to="/assistant"
+            class="nav-item"
+            :class="{ active: route.path === '/assistant' }"
+          >
+            零号员工
+          </router-link>
+          <router-link
             to="/approvals"
             class="nav-item"
             :class="{ active: route.path === '/approvals' }"

@@ -572,3 +572,51 @@ async def test_legacy_agent_tasks_respect_deny_policy(
     assert body["output"] == "旧链路已处理"
     assert tool_contents and "工具调用被策略禁止" in tool_contents[-1]
     assert marker not in tool_contents[-1]
+
+
+@pytest.mark.asyncio
+async def test_conversation_rename_and_delete(
+    client, publisher_headers, admin_headers, monkeypatch
+):
+    persona = "chat-crud-persona"
+    await _publish_capability(
+        client, publisher_headers, admin_headers, persona, "agent", _agent_zip(persona)
+    )
+    _fake_credentials(monkeypatch)
+
+    async def fake_chat(messages, tools, *, client=None):
+        return {"choices": [{"message": {"role": "assistant", "content": "收到"}}]}
+
+    monkeypatch.setattr(agent_runner, "_chat_completion", fake_chat)
+
+    r = await client.post(
+        f"/api/runtime/agents/{persona}/conversations",
+        headers=admin_headers,
+        json={"title": "", "channel": "desktop"},
+    )
+    assert r.status_code == 201, r.text
+    conv_id = r.json()["id"]
+
+    r = await client.post(
+        f"/api/runtime/conversations/{conv_id}/messages",
+        headers=admin_headers,
+        json={"message": "测试消息"},
+    )
+    assert r.status_code == 200, r.text
+
+    r = await client.patch(
+        f"/api/runtime/conversations/{conv_id}",
+        headers=admin_headers,
+        json={"title": "重命名后的会话"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["title"] == "重命名后的会话"
+
+    r = await client.delete(
+        f"/api/runtime/conversations/{conv_id}", headers=admin_headers
+    )
+    assert r.status_code == 200, r.text
+    r = await client.get(
+        f"/api/runtime/conversations/{conv_id}/messages", headers=admin_headers
+    )
+    assert r.status_code == 404

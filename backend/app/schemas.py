@@ -1037,6 +1037,10 @@ class AgentConversationCreate(BaseModel):
     context: dict[str, Any] = Field(default_factory=dict)
 
 
+class AgentConversationUpdate(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+
+
 class AgentConversationOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
