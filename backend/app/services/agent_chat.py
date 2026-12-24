@@ -46,6 +46,7 @@ from app.services.marketplace import (
 from app.services.mcp_bridge import MCPBridge
 from app.services.mcp_gateway import load_gateway_config_by_name
 from app.services.runtime_settings import agent_max_iterations
+from app.services.self_env import self_env_overlay
 from app.services.tool_governance import approval_summary, resolve_tool_effect
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -199,6 +200,7 @@ async def _prepare_runtime(
                             }
                         )
                         continue
+                    user_env = {**user_env, **self_env_overlay(user)}
                 prepared.append((m["name"], mcp_cap, cap_env, user_env))
             except Exception as exc:  # noqa: BLE001
                 mcp_info.append(

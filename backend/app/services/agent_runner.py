@@ -594,6 +594,9 @@ async def _run_agent_llm(
                             }
                         )
                         continue
+                    from app.services.self_env import self_env_overlay
+
+                    user_env = {**user_env, **self_env_overlay(user)}
                 prepared.append((m["name"], mcp_cap, cap_env, user_env))
             except Exception as exc:  # noqa: BLE001
                 mcp_info.append({"name": m["name"], "connected": False, "error": str(exc)[:200]})

@@ -117,6 +117,8 @@ class Settings(BaseSettings):
     # 按提问人限流：默认 10 次 / 300 秒；limit<=0 关闭
     im_channel_user_rate_limit: int = 10
     im_channel_user_window_seconds: int = 300
+    # IM 工作台工具 OBO 受众：Market 用用户 SSO 令牌换取 aud=im 的短期访问令牌
+    market_im_audience: str = "im"
 
     # 工具沙箱
     tool_timeout_seconds: int = 15
