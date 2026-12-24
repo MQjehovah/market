@@ -9,6 +9,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models import Capability, User
 
@@ -107,23 +108,54 @@ def build_coding_package() -> bytes:
 async def ensure_coding_agent_capability(db: AsyncSession) -> Capability | None:
     """启动幂等发布内置 coding Agent 能力包。"""
     existing = await db.scalar(
-        select(Capability).where(
+        select(Capability)
+        .options(selectinload(Capability.artifacts))
+        .where(
             Capability.name == CODING_AGENT_NAME,
             Capability.type == "agent",
             Capability.status == "published",
         )
     )
-    if existing is not None:
-        return existing
+    from app.config import get_settings
+
+    desired_module = (get_settings().agent_default_llm_module or "").strip()
     author = await db.scalar(
         select(User).where(User.role == "admin", User.is_active.is_(True)).limit(1)
     )
     if author is None:
-        return None
+        return existing
     try:
         content = build_coding_package()
     except FileNotFoundError:
-        return None
+        return existing
+    if existing is not None:
+        from app.services.agent_package import parse_plugin_meta
+        from app.services.capabilities import read_capability_files
+        from app.services.capability_package import apply_package
+
+        try:
+            meta = parse_plugin_meta(read_capability_files(existing) or {})
+            model_cfg = (
+                (meta.get("runtime") or {}).get("model")
+                if isinstance(meta.get("runtime"), dict)
+                else {}
+            )
+            current_module = ""
+            if isinstance(model_cfg, dict):
+                current_module = str(
+                    model_cfg.get("module") or model_cfg.get("capability") or ""
+                ).strip()
+        except Exception:  # noqa: BLE001
+            current_module = ""
+        if current_module == desired_module:
+            return existing
+        return await apply_package(
+            db,
+            author,
+            existing,
+            content,
+            filename=f"{CODING_AGENT_NAME}-{CODING_AGENT_VERSION}.zip",
+        )
     cap = Capability(
         name=CODING_AGENT_NAME,
         display_name="编程 Agent",
