@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -139,6 +140,63 @@ async def run_chat_turn(
     finally:
         if prepared is not None:
             await prepared.bridge.close()
+        if ctx_token is not None:
+            agent_runner._llm_ctx.reset(ctx_token)
+
+
+async def run_stateless_agent(
+    db: AsyncSession,
+    user: Any,
+    cap: Capability,
+    task_text: str,
+    *,
+    max_iterations: int | None = None,
+    extra_deps: list[dict[str, str]] | None = None,
+    credentials: tuple[str, str, str] | None = None,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    """无状态 Agent 运行：复用同一 Runtime，不写会话记忆，审批 fail-closed。"""
+    if on_event is not None:
+        await agent_runner._emit(on_event, {"type": "status", "phase": "resolving_deps"})
+    prepared = await prepare_runtime(db, user, cap, extra_deps=extra_deps)
+    if on_event is not None:
+        await agent_runner._emit(on_event, {"type": "status", "phase": "ready"})
+    ctx_token = agent_runner._llm_ctx.set(credentials) if credentials else None
+    try:
+        messages = [
+            {"role": "system", "content": _system_content(prepared)},
+            {"role": "user", "content": task_text},
+        ]
+        result = await run_react_loop(
+            db,
+            user,
+            cap,
+            prepared,
+            run_id=f"task:{uuid.uuid4()}",
+            conversation_id="",
+            run=None,
+            conversation=None,
+            messages=messages,
+            steps=[],
+            round_idx=0,
+            tool_calls_count=0,
+            on_event=on_event,
+            approval_mode="reject",
+            started_mono=time.monotonic(),
+            max_iterations=max_iterations,
+            count_all_tool_calls=True,
+            usage_action="agent_run",
+            usage_payload={"task": task_text[:500]},
+        )
+        return {
+            "mode": "llm",
+            "output": result.get("output") or "",
+            "runtime": prepared.runtime,
+            "tool_calls": result.get("tool_calls", 0),
+            "steps": result.get("steps") or [],
+        }
+    finally:
+        await prepared.bridge.close()
         if ctx_token is not None:
             agent_runner._llm_ctx.reset(ctx_token)
 

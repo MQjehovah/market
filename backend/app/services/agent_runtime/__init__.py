@@ -16,6 +16,11 @@ from app.services.agent_runtime.definition import (
     load_agent_definition,
     parse_runtime_config,
 )
+from app.services.agent_runtime.service import (
+    resume_run,
+    run_chat_turn,
+    run_stateless_agent,
+)
 from app.services.agent_runtime.tools import (
     PreparedRuntime,
     emit_pause,
@@ -44,4 +49,7 @@ __all__ = [
     "prepare_runtime",
     "process_tool_batch",
     "record_invocation",
+    "resume_run",
+    "run_chat_turn",
+    "run_stateless_agent",
 ]

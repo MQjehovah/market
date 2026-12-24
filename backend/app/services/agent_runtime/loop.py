@@ -96,12 +96,14 @@ async def _finish_with_output(
             "message_id": assistant.id,
         }
 
+    payload = dict(usage_payload or {})
+    payload["tool_calls"] = tool_calls_count
     await record_usage(
         db,
         user,
         cap,
         usage_action,
-        usage_payload or {"tool_calls": tool_calls_count},
+        payload,
         duration_ms=duration_ms,
         conversation_id=conversation_id,
     )
@@ -135,6 +137,8 @@ async def run_react_loop(
     decisions: dict[str, ToolApproval] | None = None,
     approval_mode: str = "pause",
     started_mono: float | None = None,
+    max_iterations: int | None = None,
+    count_all_tool_calls: bool = False,
     usage_action: str = "agent_chat",
     usage_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -170,9 +174,13 @@ async def run_react_loop(
             decisions = None
 
         iterations = (
-            prepared.definition.runtime.loop.max_iterations
-            or agent_max_iterations()
-            or agent_runner.DEFAULT_MAX_ITERATIONS
+            max_iterations
+            if max_iterations is not None
+            else (
+                prepared.definition.runtime.loop.max_iterations
+                or agent_max_iterations()
+                or agent_runner.DEFAULT_MAX_ITERATIONS
+            )
         )
         while round_idx < iterations:
             round_idx += 1
@@ -254,7 +262,9 @@ async def run_react_loop(
                     on_event=on_event,
                     approval_mode=approval_mode,
                 )
-                tool_calls_count += executed
+                tool_calls_count += (
+                    len(tool_calls_msg) if count_all_tool_calls else executed
+                )
                 for tc, content in zip(tool_calls_msg, contents):
                     messages.append(
                         {
@@ -266,6 +276,8 @@ async def run_react_loop(
                 continue
 
             output = str(message.get("content") or "")
+            if conversation is None:
+                steps.append({"kind": "output", "output": agent_runner._clip(output)})
             return await _finish_with_output(
                 db,
                 user,
