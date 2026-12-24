@@ -157,6 +157,10 @@ async def test_a2a_task_real_llm(client, publisher_headers, admin_headers, monke
 
     monkeypatch.setattr(agent_runner, "is_llm_configured", lambda: True)
     monkeypatch.setattr(agent_runner, "_chat_completion", fake_chat)
+    monkeypatch.setattr(
+        "app.services.router_key.personal_gateway_credentials",
+        lambda user: ("http://gw/v1", "sk-test", "model"),
+    )
 
     r = await client.get(f"/api/capabilities?q={persona}&type=agent&page_size=5")
     cap_id = r.json()["items"][0]["id"]
@@ -496,6 +500,7 @@ async def test_chat_completion_stream_parses_sse(monkeypatch):
         [{"role": "user", "content": "hi"}], [], on_event=on_event
     )
     assert msg["content"] == "你好"
+    assert msg.get("reasoning_content") == "思考"
     assert "tool_calls" not in msg
     assert any(e["type"] == "reasoning" and e["content"] == "思考" for e in events)
     assert "".join(e["content"] for e in events if e["type"] == "token") == "你好"

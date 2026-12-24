@@ -184,11 +184,35 @@ class LLMModuleExecutor:
         if explicit:
             base, key, model = explicit
             return base, key, model_override or model
-        if self.module is None:
-            return None
         settings = get_settings()
+        platform_configured = bool(
+            settings.llm_base_url and settings.llm_api_key and settings.llm_model
+        )
+        if self.module is None:
+            if is_service_identity(self.user):
+                if not platform_configured:
+                    return None
+                return (
+                    settings.llm_base_url,
+                    settings.llm_api_key,
+                    settings.llm_model,
+                )
+            # 兼容未配置任何网关的模拟降级路径；一旦平台配置了网关，
+            # 个人用户必须显式提供个人 Gateway 密钥，不得静默回退平台密钥。
+            if not platform_configured:
+                return None
+            from app.services.router_key import personal_gateway_credentials
+
+            personal = personal_gateway_credentials(self.user)
+            if not personal:
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "缺少个人 Gateway 密钥，请先完成企业登录或在个人中心配置个人网关密钥",
+                )
+            base, key, model = personal
+            return base, key, model_override or model
         if is_service_identity(self.user):
-            if not (settings.llm_base_url and settings.llm_api_key and settings.llm_model):
+            if not platform_configured:
                 raise HTTPException(
                     status.HTTP_503_SERVICE_UNAVAILABLE,
                     "Agent 运行时未配置平台模型网关",

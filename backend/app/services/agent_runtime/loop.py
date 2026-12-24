@@ -288,13 +288,7 @@ async def run_react_loop(
                 for tc in tool_calls_msg:
                     if not tc.get("id"):
                         tc["id"] = f"call_{uuid.uuid4().hex[:16]}"
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": message.get("content") or "",
-                        "tool_calls": tool_calls_msg,
-                    }
-                )
+                messages.append(_assistant_payload(message, tool_calls=tool_calls_msg))
                 needs_approval = False
                 if approval_mode == "pause":
                     for tc in tool_calls_msg:
@@ -445,6 +439,25 @@ def _ensure_tool_ids(tool_calls: list[dict[str, Any]]) -> None:
             tc["id"] = f"call_{uuid.uuid4().hex[:16]}"
 
 
+def _assistant_payload(
+    message: dict[str, Any],
+    *,
+    content: str | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "role": "assistant",
+        "content": content if content is not None else (message.get("content") or ""),
+    }
+    calls = tool_calls if tool_calls is not None else message.get("tool_calls")
+    if calls:
+        payload["tool_calls"] = calls
+    reasoning = message.get("reasoning_content")
+    if reasoning:
+        payload["reasoning_content"] = reasoning
+    return payload
+
+
 async def _needs_approval(
     db: AsyncSession, cap: Capability, tool_calls: list[dict[str, Any]], approval_mode: str
 ) -> bool:
@@ -513,6 +526,7 @@ async def run_reflective_loop(
     eval_feedback = str(state.get("eval_feedback") or "")
     last_goal_met = bool(state.get("last_goal_met"))
     candidate_output: str | None = state.get("candidate_output")
+    candidate_reasoning = str(state.get("candidate_reasoning") or "")
     context_manager = prepared.context_manager
     executor = _make_executor(db, user, prepared)
     last_context_stats: dict[str, Any] | None = state.get("context_stats")
@@ -598,7 +612,7 @@ async def run_reflective_loop(
                 gateway_meta=gateway_meta,
             )
             plan_text = str(plan_message.get("content") or "").strip() or "已制定执行计划。"
-            messages.append({"role": "assistant", "content": plan_text})
+            messages.append(_assistant_payload(plan_message, content=plan_text))
             phase = "execute"
             phase_rounds = 0
             await agent_runner._emit(
@@ -657,8 +671,15 @@ async def run_reflective_loop(
                     phase_rounds = 0
                     continue
                 if candidate_output is not None:
-                    messages.append({"role": "assistant", "content": candidate_output})
+                    candidate_payload: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": candidate_output,
+                    }
+                    if candidate_reasoning:
+                        candidate_payload["reasoning_content"] = candidate_reasoning
+                    messages.append(candidate_payload)
                     candidate_output = None
+                    candidate_reasoning = ""
                 feedback_text = f"[阶段评估反馈] 目标尚未达成。评估：{assessment}"
                 if next_step:
                     feedback_text += f" 下一步：{next_step}"
@@ -692,13 +713,7 @@ async def run_reflective_loop(
             tool_calls_msg = message.get("tool_calls")
             if tool_calls_msg:
                 _ensure_tool_ids(tool_calls_msg)
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": message.get("content") or "",
-                        "tool_calls": tool_calls_msg,
-                    }
-                )
+                messages.append(_assistant_payload(message, tool_calls=tool_calls_msg))
                 if (
                     await _needs_approval(db, cap, tool_calls_msg, approval_mode)
                     and run is not None
@@ -761,6 +776,7 @@ async def run_reflective_loop(
                     steps.append({"kind": "output", "output": agent_runner._clip(output)})
                 return await _finish(output)
             candidate_output = output
+            candidate_reasoning = str(message.get("reasoning_content") or "")
             phase = "evaluate"
 
         output = (
@@ -980,13 +996,7 @@ async def run_team_loop(
             tool_calls_msg = message.get("tool_calls")
             if tool_calls_msg:
                 _ensure_tool_ids(tool_calls_msg)
-                role_messages.append(
-                    {
-                        "role": "assistant",
-                        "content": message.get("content") or "",
-                        "tool_calls": tool_calls_msg,
-                    }
-                )
+                role_messages.append(_assistant_payload(message, tool_calls=tool_calls_msg))
                 if (
                     await _needs_approval(db, cap, tool_calls_msg, approval_mode)
                     and run is not None

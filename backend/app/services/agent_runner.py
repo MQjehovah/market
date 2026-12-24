@@ -274,6 +274,7 @@ async def _consume_chat_stream(
     emit_tokens: bool,
 ) -> dict:
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     tool_acc: dict[int, dict[str, Any]] = {}
     saw_tool_calls = False
     coalescer = _StreamCoalescer(on_event)
@@ -309,6 +310,7 @@ async def _consume_chat_stream(
             if reasoning is None:
                 reasoning = delta.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
+                reasoning_parts.append(reasoning)
                 await coalescer.push("reasoning", reasoning)
 
             tcs = delta.get("tool_calls")
@@ -330,6 +332,9 @@ async def _consume_chat_stream(
         "role": "assistant",
         "content": "".join(content_parts),
     }
+    if reasoning_parts:
+        # DeepSeek 等 thinking 模式要求后续请求把 assistant.reasoning_content 原样传回
+        message["reasoning_content"] = "".join(reasoning_parts)
     if tool_acc:
         message["tool_calls"] = [tool_acc[i] for i in sorted(tool_acc.keys())]
     return message
