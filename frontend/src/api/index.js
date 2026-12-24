@@ -129,7 +129,18 @@ async function streamPost(path, data, onEvent, options = {}) {
     const decoder = new TextDecoder()
     let buf = ''
     while (true) {
-      const { done, value } = await reader.read()
+      let chunk
+      try {
+        chunk = await reader.read()
+      } catch (e) {
+        if (signal?.aborted || e?.name === 'AbortError') throw e
+        throw new ApiError(
+          0,
+          '网络连接中断，请稍后重试（服务更新或网络波动时可能出现）',
+          String(e?.message || e)
+        )
+      }
+      const { done, value } = chunk
       if (done) break
       buf += decoder.decode(value, { stream: true })
       let sep

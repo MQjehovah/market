@@ -36,6 +36,11 @@ from app.services.marketplace import (
 from app.services.self_env import self_env_overlay
 from app.services.capabilities import to_capability_out
 from app.services.service_tokens import is_service_token, require_service_scope
+from app.services.sse_helpers import (
+    HEARTBEAT_FRAME,
+    heartbeat_interval_seconds,
+    queue_get_or_heartbeat,
+)
 
 logger = logging.getLogger("market.runtime")
 
@@ -462,6 +467,7 @@ async def run_agent_task(
 
     async def event_gen():
         task = asyncio.create_task(runner())
+        heartbeat = heartbeat_interval_seconds()
         try:
             yield _sse_frame(
                 {
@@ -472,7 +478,10 @@ async def run_agent_task(
                 }
             )
             while True:
-                event = await queue.get()
+                got_event, event = await queue_get_or_heartbeat(queue, heartbeat)
+                if not got_event:
+                    yield HEARTBEAT_FRAME
+                    continue
                 if event is None:
                     break
                 yield _sse_frame(event)

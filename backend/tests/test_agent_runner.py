@@ -319,6 +319,42 @@ async def test_runtime_task_stream_events(client, publisher_headers, admin_heade
 
 
 @pytest.mark.asyncio
+async def test_runtime_task_stream_heartbeat_keeps_slow_stream_alive(
+    client, publisher_headers, admin_headers, monkeypatch
+):
+    """LLM 首次返回较慢时推送 keep-alive 心跳行，避免代理/网络空闲超时。"""
+    persona = "llm-stream-heartbeat"
+    await _publish_capability(
+        client, publisher_headers, admin_headers, persona, "agent", _agent_zip(persona)
+    )
+
+    async def slow_stream(messages, tools, *, on_event=None, emit_tokens=True, client=None):
+        await asyncio.sleep(0.12)
+        if on_event:
+            await on_event({"type": "token", "content": "慢慢来"})
+        return {"role": "assistant", "content": "慢慢来"}
+
+    monkeypatch.setenv("SSE_HEARTBEAT_SECONDS", "0.03")
+    monkeypatch.setattr(agent_runner, "is_llm_configured", lambda: True)
+    monkeypatch.setattr(agent_runner, "_chat_completion_stream", slow_stream)
+    monkeypatch.setattr(
+        "app.services.router_key.personal_gateway_credentials",
+        lambda user: ("http://gw/v1", "sk-test", "model"),
+    )
+
+    r = await client.post(
+        f"/api/runtime/agents/{persona}/tasks?stream=true",
+        headers=admin_headers,
+        json={"task": "慢一点回答"},
+    )
+    assert r.status_code == 200, r.text
+    assert ": keep-alive" in r.text
+    events = _parse_sse(r.text)
+    done = next(e for e in events if e["type"] == "done")
+    assert done["result"]["output"] == "慢慢来"
+
+
+@pytest.mark.asyncio
 async def test_runtime_task_stream_tool_events(
     client, publisher_headers, admin_headers, monkeypatch
 ):

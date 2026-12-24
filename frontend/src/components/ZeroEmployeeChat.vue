@@ -60,7 +60,14 @@
                   {{ s.stage }} · {{ s.status }}
                 </span>
               </div>
-              <div class="content">{{ m.content || (m.streaming ? '思考中…' : '') }}</div>
+              <MarkdownView
+                v-if="m.role === 'assistant' && m.content"
+                :content="m.content"
+                class="bubble-md"
+              />
+              <div v-else class="content" :class="{ muted: m.role === 'assistant' }">
+                {{ m.content || (m.streaming ? '思考中…' : '') }}
+              </div>
             </div>
           </div>
 
@@ -111,6 +118,7 @@ import { nextTick, onMounted, ref } from 'vue'
 
 import { api, ApiError } from '../api'
 import { formatDate } from '../utils/format'
+import MarkdownView from './MarkdownView.vue'
 
 const props = defineProps({
   agentName: { type: String, default: 'zero-employee' },
@@ -411,10 +419,11 @@ onMounted(async () => {
 .msg { display: flex; }
 .msg.user { justify-content: flex-end; }
 .msg.assistant { justify-content: flex-start; }
-.bubble { max-width: 82%; padding: 10px 14px; border-radius: 12px; word-break: break-word; font-size: 14px; line-height: 1.65; }
+.bubble { max-width: 82%; min-width: 0; padding: 10px 14px; border-radius: 12px; word-break: break-word; font-size: 14px; line-height: 1.65; }
 .msg.user .bubble { background: var(--primary); color: #fff; border-bottom-right-radius: 4px; }
 .msg.assistant .bubble { background: var(--hover, #f3f4f6); border-bottom-left-radius: 4px; }
 .bubble .content { white-space: pre-wrap; }
+.bubble-md { font-size: 14px; line-height: 1.65; }
 .reasoning { font-size: 12px; color: var(--muted); white-space: pre-wrap; margin-bottom: 6px; opacity: 0.85; }
 .tool-traces { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 .tool-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }

@@ -6,6 +6,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { api } from '../api'
 import { authState } from '../stores/auth'
+import MarkdownView from './MarkdownView.vue'
 
 const props = defineProps({
   /** 实际调用的专家名（skill 试用时应传 usedBy 专家名） */
@@ -301,7 +302,7 @@ async function ask() {
         </div>
       </div>
 
-      <pre v-if="displayOutput" class="ask-output">{{ displayOutput }}</pre>
+      <MarkdownView v-if="displayOutput" :content="displayOutput" class="ask-output-md" />
     </div>
   </div>
 </template>
@@ -336,6 +337,11 @@ async function ask() {
   font-size: 13px;
   line-height: 1.55;
   font-family: inherit;
+  color: var(--text);
+}
+.ask-output-md {
+  font-size: 13px;
+  line-height: 1.62;
   color: var(--text);
 }
 .ask-reasoning { margin: 0 0 10px; }

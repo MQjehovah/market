@@ -41,6 +41,11 @@ from app.services import agent_runner, router_key
 from app.services.admin_audit import record_admin_action
 from app.services.agent_runtime.memory import MemoryService, serialize_memory
 from app.services.marketplace import resolve_capability
+from app.services.sse_helpers import (
+    HEARTBEAT_FRAME,
+    heartbeat_interval_seconds,
+    queue_get_or_heartbeat,
+)
 from app.services.tool_governance import (
     approval_summary,
     delete_tool_policy,
@@ -218,6 +223,7 @@ async def send_conversation_message(
 
     async def event_gen():
         task = asyncio.create_task(runner())
+        heartbeat = heartbeat_interval_seconds()
         try:
             yield _sse_frame(
                 {
@@ -228,7 +234,10 @@ async def send_conversation_message(
                 }
             )
             while True:
-                event = await queue.get()
+                got_event, event = await queue_get_or_heartbeat(queue, heartbeat)
+                if not got_event:
+                    yield HEARTBEAT_FRAME
+                    continue
                 if event is None:
                     break
                 yield _sse_frame(event)
