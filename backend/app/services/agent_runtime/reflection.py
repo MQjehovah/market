@@ -177,10 +177,6 @@ async def _background_executor(db: AsyncSession, payload: dict[str, Any]) -> Any
     from app.services.agent_runtime.llm import LLMModuleExecutor, resolve_llm_module
 
     service_identity = bool(payload.get("service_identity"))
-    user_id = str(payload.get("user_id") or "")
-    user = await db.get(User, user_id) if user_id else None
-    if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "后台任务所属用户不存在")
     module_name = str(
         payload.get("model_module") or payload.get("model_capability") or ""
     )
@@ -199,10 +195,14 @@ async def _background_executor(db: AsyncSession, payload: dict[str, Any]) -> Any
             )
         return LLMModuleExecutor(
             db,
-            user,
+            None,
             module=module,
             credentials=(settings.llm_base_url, settings.llm_api_key, settings.llm_model),
         )
+    user_id = str(payload.get("user_id") or "")
+    user = await db.get(User, user_id) if user_id else None
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "后台任务所属用户不存在")
     from app.services.router_key import personal_gateway_credentials
 
     credentials = personal_gateway_credentials(user)

@@ -723,6 +723,7 @@ class RuntimeTaskOut(BaseModel):
     llm_module: str = ""
     gateway_request_id: str = ""
     gateway_usage: Any = None
+    truncated: bool = False
 
 
 class AgentWizardRequest(BaseModel):
@@ -1192,6 +1193,7 @@ class AgentChatOut(BaseModel):
     llm_module: str = ""
     gateway_request_id: str = ""
     gateway_usage: Any = None
+    truncated: bool = False
 
 
 class ToolApprovalDecisionRequest(BaseModel):

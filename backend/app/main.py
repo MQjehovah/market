@@ -38,6 +38,7 @@ from app.routers import (
     triggers,
     mcp_gateway,
     llm_modules,
+    memory_proposals,
 )
 from app.models import MCPGatewayServer
 from app.seed import seed_if_empty
@@ -159,6 +160,7 @@ app.include_router(agent_edit.router)
 app.include_router(agent_wizard.router)
 app.include_router(llm_modules.admin_router)
 app.include_router(llm_modules.runtime_router)
+app.include_router(memory_proposals.router)
 app.include_router(skill_edit.router)
 app.include_router(tool_edit.router)
 app.include_router(mcp_edit.router)

@@ -96,6 +96,7 @@ async def _finish_with_output(
     usage_payload: dict[str, Any] | None = None,
     gateway_meta: dict[str, Any] | None = None,
     extra_state: dict[str, Any] | None = None,
+    truncated: bool = False,
 ) -> dict[str, Any]:
     duration_ms = int((time.monotonic() - started_mono) * 1000)
     if conversation is not None and run is not None:
@@ -118,6 +119,8 @@ async def _finish_with_output(
             state["gateway_requests"] = list(gateway_meta.get("gateway_requests") or [])
         if extra_state:
             state.update(extra_state)
+        if truncated:
+            state["truncated"] = True
         run.state = state
         run.finished_at = _utcnow()
         run.updated_at = _utcnow()
@@ -149,6 +152,7 @@ async def _finish_with_output(
             "tool_calls": tool_calls_count,
             "steps": steps,
             "message_id": assistant.id,
+            "truncated": bool(truncated),
         }
         result.update(_gateway_result_fields(gateway_meta))
         return result
@@ -173,6 +177,7 @@ async def _finish_with_output(
         "output": output,
         "tool_calls": tool_calls_count,
         "steps": steps,
+        "truncated": bool(truncated),
     }
     result.update(_gateway_result_fields(gateway_meta))
     return result
@@ -331,6 +336,7 @@ async def run_react_loop(
                     steps=steps,
                     on_event=on_event,
                     approval_mode=approval_mode,
+                    reasoning=str(message.get("reasoning_content") or ""),
                 )
                 tool_calls_count += (
                     len(tool_calls_msg) if count_all_tool_calls else executed
@@ -386,6 +392,7 @@ async def run_react_loop(
             usage_action=usage_action,
             usage_payload=usage_payload,
             gateway_meta=gateway_meta,
+            truncated=True,
         )
     finally:
         await llm_client.aclose()
@@ -544,7 +551,7 @@ async def run_reflective_loop(
         )
     )
 
-    def _finish(parts_output: str) -> Any:
+    def _finish(parts_output: str, *, truncated: bool = False) -> Any:
         return _finish_with_output(
             db,
             user,
@@ -566,6 +573,7 @@ async def run_reflective_loop(
                 "plan_text": plan_text,
                 "eval_count": eval_count,
             },
+            truncated=truncated,
         )
 
     try:
@@ -754,6 +762,7 @@ async def run_reflective_loop(
                     steps=steps,
                     on_event=on_event,
                     approval_mode=approval_mode,
+                    reasoning=str(message.get("reasoning_content") or ""),
                 )
                 tool_calls_count += (
                     len(tool_calls_msg) if count_all_tool_calls else executed
@@ -784,7 +793,7 @@ async def run_reflective_loop(
             if conversation is not None
             else f"（达到最大迭代次数 {iterations}，任务未完成）"
         )
-        return await _finish(output)
+        return await _finish(output, truncated=True)
     finally:
         await llm_client.aclose()
 
@@ -907,7 +916,7 @@ async def run_team_loop(
         )
     )
 
-    def _finish(parts_output: str) -> Any:
+    def _finish(parts_output: str, *, truncated: bool = False) -> Any:
         return _finish_with_output(
             db,
             user,
@@ -934,6 +943,7 @@ async def run_team_loop(
                     "role_round_idx": role_round_idx,
                 },
             },
+            truncated=truncated,
         )
 
     try:
@@ -1039,6 +1049,7 @@ async def run_team_loop(
                     steps=steps,
                     on_event=on_event,
                     approval_mode=approval_mode,
+                    reasoning=str(message.get("reasoning_content") or ""),
                 )
                 tool_calls_count += (
                     len(tool_calls_msg) if count_all_tool_calls else executed
@@ -1134,7 +1145,7 @@ async def run_team_loop(
             if conversation is not None
             else f"（达到最大迭代次数 {iterations}，任务未完成）"
         )
-        return await _finish(output)
+        return await _finish(output, truncated=True)
     finally:
         await llm_client.aclose()
 

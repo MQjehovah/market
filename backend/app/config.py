@@ -140,6 +140,11 @@ class Settings(BaseSettings):
     agent_background_jobs_in_app: bool = True
     agent_background_worker_interval: int = 5
     agent_background_job_timeout: int = 90
+    # 内置 Agent 默认绑定的底层 LLM 模块名（空=平台默认 Gateway 配置）
+    agent_default_llm_module: str = ""
+    # 全局记忆提案提炼（MemoryCurator）后台任务
+    agent_memory_curator_enabled: bool = True
+    agent_memory_curator_interval_hours: int = 24
     # 编程工具隔离执行后端（独立 coding-runner 服务）
     coding_runner_url: str = "http://127.0.0.1:8094"
     coding_runner_token: str = ""

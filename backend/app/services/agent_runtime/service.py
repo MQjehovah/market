@@ -307,7 +307,12 @@ async def run_stateless_agent(
     prepared = None
     try:
         prepared = await prepare_runtime(
-            db, user, cap, extra_deps=extra_deps, task_text=task_text
+            db,
+            user,
+            cap,
+            extra_deps=extra_deps,
+            task_text=task_text,
+            on_event=on_event,
         )
         if on_event is not None:
             await agent_runner._emit(on_event, {"type": "status", "phase": "ready"})
@@ -357,6 +362,7 @@ async def run_stateless_agent(
         for key in ("llm_module", "gateway_request_id", "gateway_usage"):
             if key in result:
                 payload[key] = result[key]
+        payload["truncated"] = bool(result.get("truncated"))
         return payload
     finally:
         if prepared is not None:

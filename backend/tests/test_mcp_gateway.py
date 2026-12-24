@@ -420,8 +420,8 @@ async def test_upstream_session_survives_beyond_connect_timeout(mcp_script, monk
     """
     import app.services.mcp_gateway as gw
 
-    # v2 自研 server 冷启动 import 较重（本机实测 initialize 约 1.5s），超时阈值取 3s
-    monkeypatch.setattr(gw, "CONNECT_TIMEOUT", 3.0)
+    # v2 自研 server 冷启动 import 较重；全量测试负载下可能超过 3s，阈值放宽到 8s
+    monkeypatch.setattr(gw, "CONNECT_TIMEOUT", 8.0)
     config = {
         "name": "keepalive",
         "transport": "stdio",
@@ -429,7 +429,7 @@ async def test_upstream_session_survives_beyond_connect_timeout(mcp_script, monk
         "args": [mcp_script],
     }
     async with gw.connect_upstream(config) as session:
-        await asyncio.sleep(3.6)  # 超过 CONNECT_TIMEOUT，旧实现此时上游已被杀掉
+        await asyncio.sleep(8.6)  # 超过 CONNECT_TIMEOUT，旧实现此时上游已被杀掉
         result = await session.call_tool("echo", {"text": "alive"})
     text = result.content[0].text if result.content else ""
     assert "echo:alive" in text

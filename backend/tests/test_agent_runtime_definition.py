@@ -95,3 +95,43 @@ def test_dependency_without_type_is_preserved(monkeypatch):
     cap = SimpleNamespace(name="demo", version="1.0.0", description="demo")
     d = load_agent_definition(cap)
     assert d.dependencies == [{"name": "skill-x", "type": "", "version": ""}]
+
+
+def test_runtime_config_rejects_non_finite_numbers():
+    cfg = parse_runtime_config(
+        {
+            "loop": {"max_iterations": float("nan")},
+            "model": {"temperature": float("inf")},
+            "context": {
+                "max_tokens": float("nan"),
+                "compress_ratio": float("-inf"),
+                "sliding_window_size": float("inf"),
+                "summary_max_chars": float("nan"),
+                "max_history_messages": float("inf"),
+            },
+            "memory": {"injection_limit": float("inf")},
+            "reflection": {"max_rounds": float("nan")},
+        }
+    )
+    assert cfg.loop.max_iterations is None
+    assert cfg.model.temperature is None
+    assert cfg.context.max_tokens == 0
+    assert cfg.context.compress_ratio == 0.6
+    assert cfg.context.sliding_window_size == 10
+    assert cfg.context.summary_max_chars == 6000
+    assert cfg.context.max_history_messages == 20
+    assert cfg.memory.injection_limit == 24
+    assert cfg.reflection.max_rounds == 1
+
+
+def test_load_agent_definition_uses_plugin_name_for_prompt_lookup(monkeypatch):
+    files = {
+        "plugin.json": json.dumps({"name": "plugin-name", "runtime": {}}).encode("utf-8"),
+        "agents/plugin-name.md": "---\nname: plugin-name\n---\n来自 plugin 名称的提示词".encode(
+            "utf-8"
+        ),
+    }
+    monkeypatch.setattr(defmod, "read_capability_files", lambda cap: files)
+    cap = SimpleNamespace(name="capability-name", version="1.0.0", description="demo")
+    d = load_agent_definition(cap)
+    assert d.prompt == "来自 plugin 名称的提示词"

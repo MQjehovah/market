@@ -139,3 +139,20 @@ async def test_context_manager_summary_success_and_empty_history():
     assert any("压缩摘要" in str(m.get("content")) for m in out)
     empty, empty_stats = await cm.compress_if_needed([])
     assert empty == [] and empty_stats.compressed is False
+
+
+def test_sliding_window_backfills_whole_multi_tool_batch_at_boundary():
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "帮我查两个文件"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}]},
+        {"role": "tool", "tool_call_id": "a", "content": "结果A"},
+        {"role": "tool", "tool_call_id": "b", "content": "结果B"},
+    ]
+    out = sliding_window(msgs, window_size=2)
+    assert out[0] == {"role": "system", "content": "sys"}
+    # 窗口边界切开多 tool 批次时，应把 assistant 与同批 a/b 一起补回
+    kept = out[2:]
+    assert kept[0].get("role") == "assistant"
+    assert [m.get("tool_call_id") for m in kept if m.get("role") == "tool"] == ["a", "b"]
+    assert any("早期对话摘要" in str(m.get("content") or "") for m in out[1:2])

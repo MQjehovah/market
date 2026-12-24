@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -83,24 +84,33 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _positive_int(value: Any, default: int | None) -> int | None:
+def _finite_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) else None
+
+
+def _positive_int(value: Any, default: int | None) -> int | None:
+    parsed = _finite_number(value)
+    if parsed is None:
         return default
-    parsed = int(value)
-    return parsed if parsed > 0 else default
+    result = int(parsed)
+    return result if result > 0 else default
 
 
 def _non_negative_int(value: Any, default: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    parsed = _finite_number(value)
+    if parsed is None:
         return default
-    parsed = int(value)
-    return parsed if parsed >= 0 else default
+    result = int(parsed)
+    return result if result >= 0 else default
 
 
 def _ratio(value: Any, default: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    parsed = _finite_number(value)
+    if parsed is None:
         return default
-    parsed = float(value)
     return parsed if 0.0 <= parsed <= 1.0 else default
 
 
@@ -131,11 +141,9 @@ def _parse_loop(raw: Any) -> LoopConfig:
 def _parse_model(raw: Any) -> ModelConfig:
     data = _as_dict(raw)
     temperature: float | None = None
-    value = data.get("temperature")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        temp = float(value)
-        if 0.0 <= temp <= 2.0:
-            temperature = temp
+    value = _finite_number(data.get("temperature"))
+    if value is not None and 0.0 <= value <= 2.0:
+        temperature = value
     module_name = _str(data.get("module"), "") or _str(data.get("capability"), "")
     return ModelConfig(
         module=module_name,
@@ -227,7 +235,8 @@ def load_agent_definition(cap: Any) -> AgentDefinition:
     """从能力包读取人格、依赖与运行时配置。"""
     files = read_capability_files(cap)
     meta = parse_plugin_meta(files)
-    prompt, deps = load_prompt_deps(files, cap.name)
+    prompt_name = str(meta.get("name") or cap.name)
+    prompt, deps = load_prompt_deps(files, prompt_name)
     dependencies = [
         {
             "name": str(d.get("name") or ""),

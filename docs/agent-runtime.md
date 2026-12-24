@@ -16,7 +16,8 @@
 - **底层 LLM 模块**：LLM 是和 `agent loop` / `context` / `memory` 同层的 Runtime 基础模块，不是 tool/mcp 这类市场能力，也不出现在能力货架/发布弹窗。管理员在治理后台「LLM 模块」（`/admin/llm`，API `/api/admin/llm-modules`）登记 Gateway 模型元数据，登记时校验 Gateway `/models`；Agent 通过 `plugin.json.runtime.model.module` 引用（Auth 用户可在创建向导/编辑页读取 `/api/runtime/llm-modules` 启用模块）。`LLMModuleExecutor` 是运行时模型调用唯一出口，透传并记录 `llm_module`、`gateway_request_id`、`gateway_usage`（无 usage 记 `not_provided`）。
 - **内置编程 Agent**：启动幂等发布 `coding`（显示名「编程 Agent」），包内包含人设、TEAM.md、角色 PROMPT 与 23 个开发技能；`runtime.loop.strategy=reflective`，可切换 `team`。
 - **编程工具**：内置 `file/edit/patch/grep/glob/code_search/repo_map/code_diagnostics/git/terminal`，经独立 `coding-runner` HTTP 服务执行；路径越界/绝对路径/symlink 逃逸拒绝，终端超时/输出截断，Git clone 主机白名单与用户短期凭据注入（不落日志）。`coding-runner` 不挂 Docker socket，仅工具执行，不含 Agent 循环/模型调用。
-- **前端**：`/agents/new` 创建向导（人格模板 → 工具集 → 模型与循环 → 记忆/反思 → 试聊），`/agents/:name/edit` 编辑与记忆/反思查看，`/agents/:name/chat` 通用会话调试页（工具轨迹、上下文统计、阶段事件、审批）；零号员工页复用同一组件。治理后台 `/admin/llm` 管理底层 LLM 模块；LLM 模块不作为能力市场货架 item 展示。
+- **前端**：`/agents/new` 创建向导（人格模板 → 工具集 → 模型与循环 → 记忆/反思 → 试聊），`/agents/:name/edit` 编辑与记忆/反思查看，`/agents/:name/chat` 通用会话调试页（工具轨迹、上下文统计、阶段事件、审批）；零号员工页复用同一组件。治理后台 `/admin/llm` 管理底层 LLM 模块、`/admin/memory` 审批全局记忆提案；LLM 模块不作为能力市场货架 item 展示。
+- **全局记忆提案**：`MemoryCurator` 由后台 worker 按 `AGENT_MEMORY_CURATOR_INTERVAL_HOURS`（默认 24h）周期调度，使用平台服务身份 LLM 从用户私有记忆提炼脱敏通用知识写入 `agent_memory_proposals`（pending），管理员在 `/admin/memory` 审批后写入对应 Agent 的 global 记忆；无网关或失败仅告警重试，不阻塞主流程。
 
 ## 新增/扩展 API
 
@@ -26,6 +27,7 @@
 - `POST /api/agents/wizard`（创建私有草稿 Agent，属主可直接试聊；公开上架仍走审核）
 - `GET/PUT /api/admin/llm-modules`、`PATCH/DELETE /api/admin/llm-modules/{id}`（管理员维护底层 LLM 模块）
 - `GET /api/runtime/llm-modules`（登录用户/Agent 向导读取启用中的 LLM 模块）
+- `GET /api/admin/memory-proposals?status=pending|all`、`POST /api/admin/memory-proposals/{id}/approve|reject`（管理员审批 MemoryCurator 全局记忆提案）
 - `GET/PUT /api/agents/{name}/edit` 支持返回/保存 `runtime`
 - SSE 新增事件：`context_stats`、`loop_phase`、`team_stage`、`memory_updated`
 

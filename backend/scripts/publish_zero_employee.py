@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -57,7 +58,10 @@ def build_package() -> bytes:
                 "dependencies": deps,
                 "runtime": {
                     "loop": {"strategy": "react", "max_iterations": 12, "plan_mode": False},
-                    "model": {"capability": "", "version": "", "temperature": 0.2},
+                    "model": {
+                        "module": os.environ.get("AGENT_DEFAULT_LLM_MODULE", "").strip(),
+                        "temperature": 0.2,
+                    },
                     "context": {"max_tokens": 0, "compress_ratio": 0.6, "sliding_window_size": 12},
                     "memory": {
                         "enabled": True,

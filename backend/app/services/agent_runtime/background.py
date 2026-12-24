@@ -35,11 +35,12 @@ def register_handler(job_type: str, handler: JobHandler) -> None:
 def _default_handlers() -> dict[str, JobHandler]:
     if _handlers:
         return dict(_handlers)
-    from app.services.agent_runtime import reflection
+    from app.services.agent_runtime import memory_curator, reflection
 
     register_handler("session_summary", reflection.handle_session_summary_job)
     register_handler("task_reflection", reflection.handle_task_reflection_job)
     register_handler("memory_extract", reflection.handle_memory_extract_job)
+    register_handler("memory_curator", memory_curator.handle_memory_curator_job)
     return dict(_handlers)
 
 
@@ -167,11 +168,39 @@ async def run_worker_once(worker_id: str = "", limit: int = 5) -> int:
         return await process_due_jobs(db, limit=limit, worker_id=worker)
 
 
+async def schedule_periodic_jobs() -> None:
+    """按配置周期创建定时后台任务（MemoryCurator 全局记忆提案提炼）。"""
+    settings = get_settings()
+    if not settings.agent_memory_curator_enabled:
+        return
+    interval_hours = max(1, int(settings.agent_memory_curator_interval_hours or 24))
+    now = _utcnow()
+    async with SessionLocal() as db:
+        latest = await db.scalar(
+            select(AgentBackgroundJob)
+            .where(AgentBackgroundJob.job_type == "memory_curator")
+            .order_by(AgentBackgroundJob.created_at.desc())
+            .limit(1)
+        )
+        if latest is not None and latest.created_at is not None:
+            created = latest.created_at.replace(tzinfo=None)
+            if created > now - timedelta(hours=interval_hours):
+                return
+        await enqueue_job(
+            db,
+            "memory_curator",
+            {"service_identity": True},
+            idempotency_key=f"memory-curator:{now.strftime('%Y%m%d%H')}",
+        )
+        await db.commit()
+
+
 async def _worker_loop() -> None:
     settings = get_settings()
     interval = max(1, int(settings.agent_background_worker_interval or 5))
     while True:
         try:
+            await schedule_periodic_jobs()
             await asyncio.sleep(interval)
             await run_worker_once()
         except asyncio.CancelledError:

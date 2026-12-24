@@ -22,6 +22,7 @@ const ADMIN_TITLES = {
   users: '用户管理',
   gateway: 'MCP 网关',
   llm: 'LLM 模块',
+  memory: '记忆提案',
   tokens: '服务令牌',
   tools: '工具策略与审计'
 }

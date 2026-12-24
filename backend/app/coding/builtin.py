@@ -74,6 +74,15 @@ def build_coding_package() -> bytes:
         if rel == "plugin.json":
             continue
         files[rel] = path.read_bytes()
+    from app.config import get_settings
+
+    runtime = {
+        **DEFAULT_RUNTIME,
+        "model": {
+            **DEFAULT_RUNTIME["model"],
+            "module": (get_settings().agent_default_llm_module or "").strip(),
+        },
+    }
     plugin = {
         "name": CODING_AGENT_NAME,
         "description": "内置编程 Agent（代码工程师）：规划、实现、测试与代码审核流水线",
@@ -85,7 +94,7 @@ def build_coding_package() -> bytes:
             {"name": tool, "type": "builtin", "version": "1.0.0"}
             for tool in BUILTIN_TOOL_DEPENDENCIES
         ],
-        "runtime": DEFAULT_RUNTIME,
+        "runtime": runtime,
     }
     files["plugin.json"] = json.dumps(plugin, ensure_ascii=False, indent=2).encode("utf-8")
     buf = io.BytesIO()

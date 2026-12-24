@@ -113,15 +113,14 @@ def estimate_tokens(
     return max(1, int(payload_bytes / 3.5))
 
 
-def _tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
-    ids: set[str] = set()
-    for message in messages:
-        if message.get("role") != "assistant":
-            continue
-        for call in message.get("tool_calls") or []:
-            if isinstance(call, dict) and call.get("id"):
-                ids.add(str(call["id"]))
-    return ids
+def _tool_call_ids_for(message: dict[str, Any]) -> set[str]:
+    if message.get("role") != "assistant":
+        return set()
+    return {
+        str(call["id"])
+        for call in (message.get("tool_calls") or [])
+        if isinstance(call, dict) and call.get("id")
+    }
 
 
 def sanitize_tool_pairs(
@@ -190,46 +189,55 @@ def sliding_window(
     if len(non_system) <= window_size:
         return messages
 
-    kept = list(non_system[-window_size:])
-    required_ids: set[str] = set()
-    for message in kept:
-        if message.get("role") == "assistant" and message.get("tool_calls"):
-            for call in message["tool_calls"]:
-                if isinstance(call, dict) and call.get("id"):
-                    required_ids.add(str(call["id"]))
-    responded = {
-        str(m.get("tool_call_id"))
-        for m in kept
-        if m.get("role") == "tool" and m.get("tool_call_id")
-    }
-    start = len(non_system) - window_size - 1
-    missing = required_ids - responded
-    while missing and start >= 0:
-        message = non_system[start]
-        kept.insert(0, message)
-        if message.get("role") == "tool" and message.get("tool_call_id") in missing:
-            missing.discard(str(message["tool_call_id"]))
-        start -= 1
+    window_size = max(1, int(window_size or 1))
+    kept_indices = set(range(len(non_system) - window_size, len(non_system)))
+    # 窗口边界可能切开一轮多 tool 调用：补齐其 assistant 与同批所有 tool 结果，
+    # 保证 assistant(tool_calls) 与 tool 消息成对且不丢失多 tool 批次。
+    changed = True
+    while changed:
+        changed = False
+        declared: set[str] = set()
+        for idx in kept_indices:
+            declared |= _tool_call_ids_for(non_system[idx])
+        for idx in sorted(kept_indices):
+            message = non_system[idx]
+            if message.get("role") != "tool":
+                continue
+            call_id = str(message.get("tool_call_id") or "")
+            if not call_id or call_id in declared:
+                continue
+            for prev in range(idx - 1, -1, -1):
+                candidate = non_system[prev]
+                call_ids = _tool_call_ids_for(candidate)
+                if not call_ids or call_id not in call_ids:
+                    continue
+                if prev not in kept_indices:
+                    kept_indices.add(prev)
+                    changed = True
+                cursor = prev + 1
+                while cursor < len(non_system) and non_system[cursor].get("role") == "tool":
+                    sibling_id = str(non_system[cursor].get("tool_call_id") or "")
+                    if sibling_id in call_ids and cursor not in kept_indices:
+                        kept_indices.add(cursor)
+                        changed = True
+                    cursor += 1
+                declared |= call_ids
+                break
+        # 若保留的 assistant 有 tool_calls，补齐紧随其后的同批 tool 结果
+        for idx in sorted(kept_indices):
+            call_ids = _tool_call_ids_for(non_system[idx])
+            if not call_ids:
+                continue
+            cursor = idx + 1
+            while cursor < len(non_system) and non_system[cursor].get("role") == "tool":
+                if str(non_system[cursor].get("tool_call_id") or "") in call_ids:
+                    if cursor not in kept_indices:
+                        kept_indices.add(cursor)
+                        changed = True
+                cursor += 1
 
-    kept_call_ids = {
-        str(call["id"])
-        for m in kept
-        if m.get("role") == "assistant"
-        for call in (m.get("tool_calls") or [])
-        if isinstance(call, dict) and call.get("id")
-    }
-    kept = [
-        m
-        for m in kept
-        if not (
-            m.get("role") == "tool"
-            and m.get("tool_call_id")
-            and str(m["tool_call_id"]) not in kept_call_ids
-        )
-    ]
-
-    kept_object_ids = {id(m) for m in kept}
-    evicted = [m for m in non_system if id(m) not in kept_object_ids]
+    kept = [non_system[idx] for idx in sorted(kept_indices)]
+    evicted = [non_system[idx] for idx in range(len(non_system)) if idx not in kept_indices]
     filtered = [
         m
         for m in evicted

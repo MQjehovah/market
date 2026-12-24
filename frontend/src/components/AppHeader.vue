@@ -214,6 +214,13 @@ onUnmounted(() => {
           LLM 模块
         </router-link>
         <router-link
+          to="/admin/memory"
+          class="nav-item"
+          :class="{ active: adminSection === 'memory' }"
+        >
+          记忆提案
+        </router-link>
+        <router-link
           to="/admin/tokens"
           class="nav-item"
           :class="{ active: adminSection === 'tokens' }"

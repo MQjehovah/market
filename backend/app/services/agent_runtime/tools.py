@@ -105,6 +105,7 @@ async def prepare_runtime(
     extra_deps: list[dict[str, str]] | None = None,
     task_text: str = "",
     shared_context: bool = False,
+    on_event: EventCallback | None = None,
 ) -> PreparedRuntime:
     """解析人设/依赖、连接 MCP、生成 system prompt 与工具定义。"""
     definition = load_agent_definition(cap)
@@ -203,6 +204,15 @@ async def prepare_runtime(
                     return {"name": name, "connected": False, "error": str(exc)[:200]}
 
         if prepared:
+            if on_event is not None:
+                await agent_runner._emit(
+                    on_event,
+                    {
+                        "type": "status",
+                        "phase": "connecting_mcp",
+                        "count": len(prepared),
+                    },
+                )
             mcp_info.extend(
                 await asyncio.gather(
                     *[_connect_one(n, c, e, u) for n, c, e, u in prepared]
@@ -419,16 +429,23 @@ async def process_tool_batch(
     steps: list[dict[str, Any]],
     on_event: EventCallback | None,
     approval_mode: str = "pause",
+    reasoning: str = "",
 ) -> tuple[list[str], int]:
     """执行一批工具调用（策略/审批已在调用前决定）；返回结果与执行数。"""
     contents: list[str] = []
     executed = 0
+    reasoning_clip = agent_runner._clip(reasoning or "", 1000)
     for tc in tool_calls:
         tool_name = tool_call_name(tc)
         args = parse_tool_args(tc)
         args_clip = agent_runner._clip(json.dumps(args, ensure_ascii=False))
         steps.append(
-            {"kind": "call", "name": tool_name, "arguments": args_clip, "reasoning": ""}
+            {
+                "kind": "call",
+                "name": tool_name,
+                "arguments": args_clip,
+                "reasoning": reasoning_clip,
+            }
         )
         await agent_runner._emit(
             on_event,
