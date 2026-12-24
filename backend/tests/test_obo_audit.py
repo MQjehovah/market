@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import select
 
-from app.database import SessionLocal, init_db
 from app.models import OboCall, User
 from app.services import obo_audit
 
@@ -21,8 +20,11 @@ async def test_record_and_list_obo_calls(tmp_path, monkeypatch):
 
     url = f"sqlite+aiosqlite:///{tmp_path / 'obo.db'}"
     engine = create_async_engine(url, connect_args={"check_same_thread": False})
-    dbmod.engine = engine
-    dbmod.SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+    # 用 monkeypatch 临时替换，测试结束后恢复全局引擎，避免污染后续用例
+    monkeypatch.setattr(dbmod, "engine", engine)
+    monkeypatch.setattr(
+        dbmod, "SessionLocal", async_sessionmaker(engine, expire_on_commit=False)
+    )
     # 同步 SessionLocal 引用到 obo_audit
     monkeypatch.setattr(obo_audit, "SessionLocal", dbmod.SessionLocal)
 

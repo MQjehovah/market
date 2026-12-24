@@ -76,6 +76,12 @@ async def lifespan(app: FastAPI):
     finally:
         await stop_trigger_scheduler()
         await stop_scheduler()
+        try:
+            from app.services.mcp_pool import get_mcp_pool
+
+            await get_mcp_pool().close_all()
+        except Exception:  # noqa: BLE001 — 关闭池失败不阻塞应用退出
+            pass
         await gateway_registry.shutdown()
 
 
