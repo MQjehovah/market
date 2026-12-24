@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -17,6 +17,7 @@ from app.models import AgentConversation, AgentRun, Capability, ToolApproval, To
 from app.services import agent_runner
 from app.services.agent_runtime.context import ContextManager
 from app.services.agent_runtime.definition import AgentDefinition, load_agent_definition
+from app.services.agent_runtime.memory import MemoryService, record_failure_lesson
 from app.services.capability_secrets import (
     is_service_identity,
     is_user_bound,
@@ -49,6 +50,8 @@ class PreparedRuntime:
     system_static: str
     system_dynamic: str
     context_manager: ContextManager
+    memory_items: list[Any] = field(default_factory=list)
+    shared_context: bool = False
 
 
 def _merge_runtime_buckets(target: dict[str, Any], extra: dict[str, Any]) -> None:
@@ -74,12 +77,33 @@ def _user_context_text(user: Any) -> str:
     return f"当前用户：{label}"
 
 
+async def _llm_summary_fn(messages: list[dict[str, Any]]) -> str:
+    """上下文 LLM 摘要（失败由 ContextManager 降级为规则折叠）。"""
+    from app.services.agent_runtime.reflection import (
+        SUMMARY_SYSTEM_PROMPT,
+        summarize_messages,
+    )
+
+    content = summarize_messages(messages, 6000)
+    data = await agent_runner._chat_completion(
+        [
+            {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+            {"role": "user", "content": content},
+        ],
+        [],
+    )
+    message = ((data.get("choices") or [{}])[0].get("message") or {}) if isinstance(data, dict) else {}
+    return str(message.get("content") or "")
+
+
 async def prepare_runtime(
     db: AsyncSession,
     user: Any,
     cap: Capability,
     *,
     extra_deps: list[dict[str, str]] | None = None,
+    task_text: str = "",
+    shared_context: bool = False,
 ) -> PreparedRuntime:
     """解析人设/依赖、连接 MCP、生成 system prompt 与工具定义。"""
     definition = load_agent_definition(cap)
@@ -171,6 +195,30 @@ async def prepare_runtime(
 
         system_static = agent_runner._system_prompt(cap, definition.prompt, runtime)
         system_dynamic = _user_context_text(user)
+        memory_items: list[Any] = []
+        memory_cfg = definition.runtime.memory
+        if (
+            memory_cfg.enabled
+            and not shared_context
+            and not is_service_identity(user)
+            and getattr(user, "id", None)
+        ):
+            memory_items = await MemoryService.search(
+                db,
+                cap.name,
+                user.id,
+                task_text,
+                limit=memory_cfg.injection_limit,
+                per_category_limit=memory_cfg.per_category_limit,
+            )
+            memory_text = MemoryService.render_prompt(memory_items)
+            if memory_text:
+                system_dynamic = (
+                    f"{system_dynamic}\n\n## 记忆上下文\n\n{memory_text}".strip()
+                    if system_dynamic
+                    else f"## 记忆上下文\n\n{memory_text}"
+                )
+        summary_fn = _llm_summary_fn if definition.runtime.context.max_tokens > 0 else None
         return PreparedRuntime(
             definition=definition,
             runtime=runtime,
@@ -179,7 +227,11 @@ async def prepare_runtime(
             tools=tools,
             system_static=system_static,
             system_dynamic=system_dynamic,
-            context_manager=ContextManager(definition.runtime.context),
+            context_manager=ContextManager(
+                definition.runtime.context, summary_fn=summary_fn
+            ),
+            memory_items=memory_items,
+            shared_context=shared_context,
         )
     except Exception:
         await bridge.close()
@@ -236,6 +288,35 @@ async def record_invocation(
             created_at=_utcnow(),
         )
     )
+
+
+async def _record_tool_failure(
+    db: AsyncSession,
+    user: Any,
+    cap: Capability,
+    prepared: PreparedRuntime,
+    tool_name: str,
+    error: str,
+) -> None:
+    memory_cfg = prepared.definition.runtime.memory
+    if (
+        not memory_cfg.enabled
+        or prepared.shared_context
+        or is_service_identity(user)
+        or not getattr(user, "id", None)
+        or not error
+    ):
+        return
+    try:
+        await record_failure_lesson(
+            db,
+            agent_name=cap.name,
+            owner_user_id=user.id,
+            tool_name=tool_name,
+            error=error,
+        )
+    except Exception:  # noqa: BLE001 — 失败经验写入不影响主流程
+        pass
 
 
 async def execute_single_tool(
@@ -313,6 +394,9 @@ async def process_tool_batch(
                 status_value="denied",
                 error="denied by tool policy",
             )
+            await _record_tool_failure(
+                db, user, cap, prepared, tool_name, "工具调用被策略禁止"
+            )
         elif effect == "require_approval" and approval_mode == "reject":
             message = (
                 "工具调用需要人工审批，请使用 Market 会话运行时"
@@ -324,6 +408,9 @@ async def process_tool_batch(
                 **base_audit,
                 status_value="error",
                 error=message[:500],
+            )
+            await _record_tool_failure(
+                db, user, cap, prepared, tool_name, message
             )
         elif effect == "require_approval" and (
             approval is None or approval.status != "approved"
@@ -342,6 +429,9 @@ async def process_tool_batch(
                 **base_audit,
                 status_value="rejected" if approval is not None else "error",
                 error=message[:500],
+            )
+            await _record_tool_failure(
+                db, user, cap, prepared, tool_name, message
             )
         else:
             started = time.monotonic()
@@ -364,6 +454,9 @@ async def process_tool_batch(
                     error=str(exc.detail)[:500],
                     duration_ms=int((time.monotonic() - started) * 1000),
                 )
+                await _record_tool_failure(
+                    db, user, cap, prepared, tool_name, str(exc.detail)
+                )
             except Exception as exc:  # noqa: BLE001
                 content = json.dumps({"error": str(exc)}, ensure_ascii=False)
                 await record_invocation(
@@ -372,6 +465,9 @@ async def process_tool_batch(
                     status_value="error",
                     error=str(exc)[:500],
                     duration_ms=int((time.monotonic() - started) * 1000),
+                )
+                await _record_tool_failure(
+                    db, user, cap, prepared, tool_name, str(exc)
                 )
         contents.append(content)
         result_clip = agent_runner._clip(content)
