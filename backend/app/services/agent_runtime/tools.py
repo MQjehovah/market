@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AgentConversation, AgentRun, Capability, ToolApproval, ToolInvocation
@@ -425,16 +426,17 @@ async def emit_pause(
         db.add(row)
         created.append(row)
     await db.flush()
-    for row in created:
+    summaries = [jsonable_encoder(approval_summary(row)) for row in created]
+    for row, summary in zip(created, summaries):
         await agent_runner._emit(
-            on_event, {"type": "approval_required", "approval": approval_summary(row)}
+            on_event, {"type": "approval_required", "approval": summary}
         )
     await db.commit()
     return {
         "status": "waiting_approval",
         "run_id": run.id,
         "conversation_id": conversation.id,
-        "approvals": [approval_summary(row) for row in created],
+        "approvals": summaries,
         "output": "",
         "tool_calls": tool_calls_count,
         "steps": steps,

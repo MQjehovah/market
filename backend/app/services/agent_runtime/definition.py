@@ -96,7 +96,7 @@ def _ratio(value: Any, default: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     parsed = float(value)
-    return parsed if 0.0 < parsed <= 1.0 else default
+    return parsed if 0.0 <= parsed <= 1.0 else default
 
 
 def _bool(value: Any, default: bool) -> bool:
