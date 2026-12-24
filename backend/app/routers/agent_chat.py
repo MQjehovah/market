@@ -8,9 +8,10 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy import select
 
 from app.auth import CurrentUser, DbSession
-from app.models import Capability, User
+from app.models import Capability, ToolApproval, ToolInvocation, User
 from app.permissions import require_permission, require_runtime_access
 from app.schemas import (
     AgentChatOut,
@@ -23,6 +24,7 @@ from app.schemas import (
     ToolApprovalDecisionOut,
     ToolApprovalDecisionRequest,
     ToolApprovalOut,
+    ToolInvocationOut,
     ToolPolicyIn,
     ToolPolicyOut,
 )
@@ -40,6 +42,7 @@ from app.services.tool_governance import (
 
 router = APIRouter(tags=["agent-chat"])
 admin_policy_router = APIRouter(prefix="/api/admin/tool-policies", tags=["tool-policy"])
+admin_audit_router = APIRouter(prefix="/api/admin", tags=["tool-audit"])
 
 
 async def _resolve_agent(db, user: User, name: str) -> Capability:
@@ -308,3 +311,52 @@ async def delete_policy(policy_id: str, db: DbSession, user: CurrentUser):
         detail=detail,
     )
     return MessageOut(message="工具策略已删除")
+
+
+# ------------------------------------------------------------------ #
+#  工具调用审计 / 审批记录（管理端）
+# ------------------------------------------------------------------ #
+
+
+def _require_audit_admin(user: User) -> None:
+    require_permission(user, "admin.audit.read")
+
+
+@admin_audit_router.get("/tool-invocations", response_model=list[ToolInvocationOut])
+async def admin_list_tool_invocations(
+    db: DbSession,
+    user: CurrentUser,
+    run_id: str = Query("", max_length=36),
+    conversation_id: str = Query("", max_length=36),
+    tool_name: str = Query("", max_length=255),
+    status: str = Query("", max_length=24),
+    limit: int = Query(100, ge=1, le=500),
+):
+    _require_audit_admin(user)
+    stmt = select(ToolInvocation)
+    if run_id:
+        stmt = stmt.where(ToolInvocation.run_id == run_id)
+    if conversation_id:
+        stmt = stmt.where(ToolInvocation.conversation_id == conversation_id)
+    if tool_name:
+        stmt = stmt.where(ToolInvocation.tool_name == tool_name)
+    if status:
+        stmt = stmt.where(ToolInvocation.status == status)
+    stmt = stmt.order_by(ToolInvocation.created_at.desc()).limit(limit)
+    return list((await db.scalars(stmt)).all())
+
+
+@admin_audit_router.get("/tool-approvals", response_model=list[ToolApprovalOut])
+async def admin_list_tool_approvals(
+    db: DbSession,
+    user: CurrentUser,
+    status: str = Query("", max_length=16),
+    limit: int = Query(100, ge=1, le=500),
+):
+    _require_audit_admin(user)
+    stmt = select(ToolApproval)
+    if status:
+        stmt = stmt.where(ToolApproval.status == status)
+    stmt = stmt.order_by(ToolApproval.created_at.desc()).limit(limit)
+    rows = (await db.scalars(stmt)).all()
+    return [ToolApprovalOut.model_validate(approval_summary(row)) for row in rows]

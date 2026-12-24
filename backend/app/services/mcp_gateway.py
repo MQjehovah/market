@@ -973,6 +973,93 @@ def parse_mcp_calls(body: bytes) -> list[MCPCall]:
     return calls
 
 
+async def _check_tool_policy_blocks(
+    scope, config: dict[str, Any], calls: list[MCPCall]
+) -> dict[str, Any] | list[dict[str, Any]] | None:
+    """MCP 网关工具级策略拦截：deny / require_approval 返回 JSON-RPC 错误且不转发上游。"""
+    tool_calls = [c for c in calls if c.method == "tools_call"]
+    if not tool_calls:
+        return None
+    audit = config.get("_audit") or {}
+    agent_name = _header(scope, "x-agent-name")[:255]
+    from app.database import SessionLocal
+    from app.models import Capability
+    from app.services.tool_governance import resolve_tool_effect
+
+    try:
+        async with SessionLocal() as db:
+            cap_name = str(audit.get("capability_name") or "")
+            if not cap_name and config.get("capability_id"):
+                cap = await db.get(Capability, config["capability_id"])
+                cap_name = cap.name if cap else ""
+            if not cap_name:
+                return None
+            effects = {
+                c.tool: await resolve_tool_effect(db, agent_name, c.tool)
+                for c in tool_calls
+            }
+    except Exception as exc:  # noqa: BLE001 — 策略查询失败 fail-closed 由上层审计记录
+        logger.warning("MCP 网关工具策略查询失败: %s", exc)
+        return None
+    blocked = [c for c in tool_calls if effects.get(c.tool, "allow") != "allow"]
+    if not blocked:
+        return None
+    errors: list[dict[str, Any]] = []
+    for c in calls:
+        if c.rpc_id is None:
+            continue
+        if c.method == "tools_call":
+            effect = effects.get(c.tool, "allow")
+            if effect == "deny":
+                errors.append(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": c.rpc_id,
+                        "error": {
+                            "code": -32010,
+                            "message": f"工具调用被策略禁止：{c.tool}",
+                        },
+                    }
+                )
+            elif effect == "require_approval":
+                errors.append(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": c.rpc_id,
+                        "error": {
+                            "code": -32011,
+                            "message": f"工具调用需要人工审批：{c.tool}",
+                            "data": {"approval_required": True, "tool": c.tool},
+                        },
+                    }
+                )
+            else:
+                errors.append(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": c.rpc_id,
+                        "error": {
+                            "code": -32012,
+                            "message": "请求因同批次存在被策略拦截的工具调用而未执行",
+                        },
+                    }
+                )
+        else:
+            errors.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": c.rpc_id,
+                    "error": {
+                        "code": -32012,
+                        "message": "请求因同批次存在被策略拦截的工具调用而未执行",
+                    },
+                }
+            )
+    if not errors:
+        return None
+    return errors[0] if len(errors) == 1 else errors
+
+
 def _content_text(content: Any) -> str:
     if not isinstance(content, list):
         return ""
@@ -1240,8 +1327,27 @@ class GatewayASGIApp:
                 await ep.handle_messages(scope, replay, send)
             return
         conversation_id = _header(scope, "x-conversation-id")[:64]
-        capture = _ResponseCapture(send)
         started = time.perf_counter()
+        blocked = await _check_tool_policy_blocks(scope, config, calls)
+        if blocked is not None:
+            await send_json(scope, receive, send, 200, blocked)
+            blocked_error = (
+                "工具调用被策略拦截"
+                if isinstance(blocked, dict)
+                else "工具调用被策略拦截（批量中存在被拒调用）"
+            )
+            await record_gateway_calls(
+                name,
+                config,
+                identity,
+                calls,
+                conversation_id,
+                int((time.perf_counter() - started) * 1000),
+                False,
+                blocked_error,
+            )
+            return
+        capture = _ResponseCapture(send)
         timeout = float(get_settings().mcp_gateway_request_timeout or 0)
         ok, error = True, ""
         try:

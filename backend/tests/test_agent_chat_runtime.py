@@ -176,7 +176,7 @@ async def test_conversation_history_and_streaming(
 
 @pytest.mark.asyncio
 async def test_tool_policy_deny_blocks_skill_execution(
-    client, publisher_headers, admin_headers, monkeypatch
+    client, publisher_headers, admin_headers, user_headers, monkeypatch
 ):
     skill_name = "deny-skill"
     marker = "绝密技能正文-不应出现"
@@ -249,6 +249,15 @@ async def test_tool_policy_deny_blocks_skill_execution(
     assert body["tool_calls"] == 0
     assert tool_messages and "工具调用被策略禁止" in tool_messages[-1]
     assert marker not in tool_messages[-1]
+
+    # 管理端审计可见，普通用户不可见
+    r = await client.get("/api/admin/tool-invocations", headers=admin_headers)
+    assert r.status_code == 200, r.text
+    rows = [row for row in r.json() if row["tool_name"] == "skill"]
+    assert rows and rows[0]["status"] == "denied"
+    assert rows[0]["agent_name"] == persona
+    r = await client.get("/api/admin/tool-invocations", headers=user_headers)
+    assert r.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -361,6 +370,10 @@ async def test_require_approval_pauses_and_resumes(
     )
     contents = [m["content"] for m in r.json()["messages"]]
     assert "审批后完成" in contents
+
+    r = await client.get("/api/admin/tool-approvals?status=approved", headers=admin_headers)
+    assert r.status_code == 200, r.text
+    assert any(row["id"] == approval["id"] for row in r.json())
 
 
 @pytest.mark.asyncio
@@ -489,3 +502,73 @@ async def test_tool_policy_admin_crud_and_precedence(
     assert r.status_code == 200, r.text
     r = await client.delete(f"/api/admin/tool-policies/{exact_id}", headers=admin_headers)
     assert r.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_legacy_agent_tasks_respect_deny_policy(
+    client, publisher_headers, admin_headers, monkeypatch
+):
+    """旧 /tasks 链路（A2A/IM 通道/工作流复用）也执行工具策略：deny 不执行工具。"""
+    skill_name = "legacy-deny-skill"
+    marker = "旧链路不应执行技能"
+    await _publish_capability(
+        client, publisher_headers, admin_headers, skill_name, "skill", _skill_zip(skill_name, marker)
+    )
+    persona = "legacy-deny-agent"
+    await _publish_capability(
+        client,
+        publisher_headers,
+        admin_headers,
+        persona,
+        "agent",
+        _agent_with_deps_zip(
+            persona, [{"name": skill_name, "type": "skill", "version": "1.0.0"}]
+        ),
+    )
+    _fake_credentials(monkeypatch)
+    r = await client.put(
+        "/api/admin/tool-policies",
+        headers=admin_headers,
+        json={"agent_name": persona, "tool_name": "skill", "effect": "deny"},
+    )
+    assert r.status_code == 200, r.text
+
+    tool_contents: list[str] = []
+
+    async def fake_chat(messages, tools, *, client=None):
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        if not tool_msgs:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_legacy",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "skill",
+                                        "arguments": json.dumps({"skill": skill_name}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        tool_contents.extend(m["content"] for m in tool_msgs)
+        return {"choices": [{"message": {"role": "assistant", "content": "旧链路已处理"}}]}
+
+    monkeypatch.setattr(agent_runner, "_chat_completion", fake_chat)
+    r = await client.post(
+        f"/api/runtime/agents/{persona}/tasks",
+        headers=admin_headers,
+        json={"task": "试一下"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()["result"]
+    assert body["output"] == "旧链路已处理"
+    assert tool_contents and "工具调用被策略禁止" in tool_contents[-1]
+    assert marker not in tool_contents[-1]

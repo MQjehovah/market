@@ -685,7 +685,26 @@ async def _run_agent_llm(
                         {"type": "tool_start", "name": tool_name, "arguments": args_clip},
                     )
                     try:
-                        if tool_name == "skill":
+                        from app.services.tool_governance import resolve_tool_effect
+
+                        effect = await resolve_tool_effect(db, cap.name, tool_name)
+                        if effect == "deny":
+                            content = json.dumps(
+                                {"ok": False, "error": f"工具调用被策略禁止：{tool_name}"},
+                                ensure_ascii=False,
+                            )
+                        elif effect == "require_approval":
+                            content = json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": (
+                                        "工具调用需要人工审批，请使用 Market 会话运行时"
+                                        f"或审批中心后重试：{tool_name}"
+                                    ),
+                                },
+                                ensure_ascii=False,
+                            )
+                        elif tool_name == "skill":
                             content = await _activate_skill(db, user, args, embedded)
                         elif bridge.has_tool(tool_name):
                             content = await bridge.call(tool_name, args)

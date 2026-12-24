@@ -1090,6 +1090,24 @@ class ToolApprovalOut(BaseModel):
     approver_id: str = ""
     created_at: datetime | None = None
     decided_at: datetime | None = None
+    expires_at: datetime | None = None
+
+
+class ToolInvocationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    run_id: str = ""
+    conversation_id: str = ""
+    user_id: str = ""
+    agent_name: str = ""
+    tool_name: str = ""
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    status: str
+    result_preview: str = ""
+    error: str = ""
+    duration_ms: int = 0
+    created_at: datetime | None = None
 
 
 class AgentChatOut(BaseModel):

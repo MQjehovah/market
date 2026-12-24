@@ -134,4 +134,5 @@ def approval_summary(row: ToolApproval) -> dict[str, Any]:
         "approver_id": row.approver_id,
         "created_at": row.created_at,
         "decided_at": row.decided_at,
+        "expires_at": row.expires_at,
     }

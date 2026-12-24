@@ -458,3 +458,83 @@ def test_sse_message_endpoint_follows_route_namespace():
     service_ep = GatewayEndpoints("demo", loader)
     assert relay_ep.sse._endpoint == "/relay/demo/messages/"
     assert service_ep.sse._endpoint == "/demo/messages/"
+
+
+# ---------- 工具策略拦截（MCP 网关入站） ----------
+
+
+@pytest.mark.asyncio
+async def test_gateway_tool_policy_deny_blocks_call(client, admin_headers, stream_stub):
+    cap_id = await _insert_capability("1.2.3")
+    await _insert_server("gov-policy-deny", capability_id=cap_id)
+    r = await client.put(
+        "/api/admin/tool-policies",
+        headers=admin_headers,
+        json={"agent_name": "", "tool_name": "add", "effect": "deny"},
+    )
+    assert r.status_code == 200, r.text
+
+    r = await _post_jsonrpc(
+        client,
+        "gov-policy-deny",
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "add", "arguments": {}}},
+        dict(admin_headers),
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["id"] == 7
+    assert body["error"]["code"] == -32010
+    assert "策略禁止" in body["error"]["message"]
+    assert stream_stub.bodies == []  # 被拦截的调用不转发上游
+
+    async with SessionLocal() as db:
+        row = (
+            await db.scalars(
+                select(MCPGatewayCall).where(MCPGatewayCall.server_name == "gov-policy-deny")
+            )
+        ).one()
+        assert row.method == "tools_call"
+        assert row.ok is False
+        assert "策略拦截" in row.error
+
+
+@pytest.mark.asyncio
+async def test_gateway_tool_policy_require_approval_and_agent_header(
+    client, admin_headers, stream_stub
+):
+    cap_id = await _insert_capability("1.2.3")
+    await _insert_server("gov-policy-agent", capability_id=cap_id)
+    r = await client.put(
+        "/api/admin/tool-policies",
+        headers=admin_headers,
+        json={
+            "agent_name": "agent-a",
+            "tool_name": "add",
+            "effect": "require_approval",
+        },
+    )
+    assert r.status_code == 200, r.text
+
+    # 不带 Agent 头命中全局默认 allow → 正常转发
+    r = await _post_jsonrpc(
+        client,
+        "gov-policy-agent",
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "add", "arguments": {}}},
+        dict(admin_headers),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["result"]["content"][0]["text"] == "ok"
+    assert len(stream_stub.bodies) == 1
+
+    # 指定 Agent 命中 require_approval → 拦截
+    r = await _post_jsonrpc(
+        client,
+        "gov-policy-agent",
+        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "add", "arguments": {}}},
+        {**admin_headers, "X-Agent-Name": "agent-a"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["error"]["code"] == -32011
+    assert body["error"]["data"]["approval_required"] is True
+    assert len(stream_stub.bodies) == 1
