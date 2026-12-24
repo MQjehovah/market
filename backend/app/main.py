@@ -61,8 +61,10 @@ async def lifespan(app: FastAPI):
     async with SessionLocal() as session:
         await seed_if_empty(session)
         from app.dws.builtin import ensure_dingtalk_capabilities
+        from app.coding.builtin import ensure_coding_agent_capability
 
         await ensure_dingtalk_capabilities(session)
+        await ensure_coding_agent_capability(session)
         await session.commit()
     from app.services.workflow_triggers import start_scheduler, stop_scheduler
     from app.services.triggers import start_trigger_scheduler, stop_trigger_scheduler

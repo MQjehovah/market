@@ -56,6 +56,11 @@ services:
       - ROUTER_ADMIN_URL=${ROUTER_ADMIN_URL:-https://ai.xzrobot.com/router}
       - ROUTER_BASE_URL=${ROUTER_BASE_URL:-https://ai.xzrobot.com/router/v1}
       - AGENT_MAX_ITERATIONS=${AGENT_MAX_ITERATIONS:-10}
+      - AGENT_BACKGROUND_JOBS_IN_APP=${AGENT_BACKGROUND_JOBS_IN_APP:-1}
+      - AGENT_DEFAULT_CONTEXT_TOKENS=${AGENT_DEFAULT_CONTEXT_TOKENS:-32000}
+      - CODING_RUNNER_URL=${CODING_RUNNER_URL:-http://coding-runner:8094}
+      - CODING_RUNNER_TOKEN=${CODING_RUNNER_TOKEN:-}
+      - CODING_RUNNER_TIMEOUT=${CODING_RUNNER_TIMEOUT:-120}
       - RUNTIME_ACCESS_ROLES=${RUNTIME_ACCESS_ROLES:-admin}
       # 多 worker 水平扩展(默认 1); 网关 MCP 流式会话无状态(默认 1=开, 多 worker 必需)
       - WORKERS=${WORKERS:-1}
@@ -99,5 +104,24 @@ services:
     command: ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8093 --root-path /market --proxy-headers --forwarded-allow-ips=* --workers ${WORKERS:-1}"]
     restart: unless-stopped
 
+  coding-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.coding-runner
+    container_name: market-coding-runner
+    expose:
+      - "8094"
+    environment:
+      - CODING_WORKSPACE_ROOT=/data/workspaces
+      - CODING_RUNNER_TOKEN=${CODING_RUNNER_TOKEN:-}
+      - CODING_ALLOWED_REPO_HOSTS=${CODING_ALLOWED_REPO_HOSTS:-github.com,gitlab.com,192.168.31.8}
+    volumes:
+      - coding_workspaces:/data/workspaces
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+    restart: unless-stopped
+
 volumes:
   market_pgdata:
+  coding_workspaces:

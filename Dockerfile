@@ -23,6 +23,7 @@ WORKDIR /app/backend
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/app ./app
+COPY packages/coding /app/packages/coding
 COPY backend/marketplace_mcp ./marketplace_mcp
 COPY backend/scripts ./scripts
 COPY --from=frontend /build/frontend/dist /app/frontend/dist

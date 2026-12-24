@@ -120,7 +120,17 @@ async def prepare_runtime(
         capability=llm_capability,
         temperature=definition.runtime.model.temperature,
     )
-    runtime = await _resolve_manifest(db, user, definition.dependencies or [])
+    from app.services.coding_tools import coding_tool_def, is_coding_tool
+
+    builtin_tool_names = [
+        str(dep.get("name") or "")
+        for dep in definition.dependencies
+        if dep.get("type") == "builtin" and is_coding_tool(str(dep.get("name") or ""))
+    ]
+    manifest_deps = [
+        dep for dep in definition.dependencies if dep.get("type") != "builtin"
+    ]
+    runtime = await _resolve_manifest(db, user, manifest_deps)
     if extra_deps:
         extra = await _resolve_manifest(db, user, extra_deps)
         _merge_runtime_buckets(runtime, extra)
@@ -202,6 +212,12 @@ async def prepare_runtime(
         runtime["mcp_connected"] = mcp_info
         runtime["mcp_tools"] = bridge.tool_names
         tools = agent_runner._tool_defs(runtime) + bridge.tool_defs
+        for builtin_name in builtin_tool_names:
+            schema = coding_tool_def(builtin_name)
+            if schema:
+                tools.append(schema)
+        if builtin_tool_names:
+            runtime["builtin_tools"] = builtin_tool_names
         skill_def = agent_runner._skill_tool_def(runtime.get("skills") or [])
         if skill_def:
             tools.append(skill_def)
@@ -355,7 +371,22 @@ async def execute_single_tool(
     prepared: PreparedRuntime,
     tool_name: str,
     args: dict[str, Any],
+    *,
+    conversation_id: str = "",
+    run_id: str = "",
 ) -> str:
+    from app.services.coding_tools import execute_coding_tool, is_coding_tool
+
+    if is_coding_tool(tool_name):
+        return await execute_coding_tool(
+            db,
+            user,
+            prepared,
+            tool_name,
+            args,
+            conversation_id=conversation_id,
+            run_id=run_id,
+        )
     if tool_name == "skill":
         return await agent_runner._activate_skill(db, user, args, prepared.embedded)
     bridge = prepared.bridge
@@ -466,7 +497,15 @@ async def process_tool_batch(
         else:
             started = time.monotonic()
             try:
-                content = await execute_single_tool(db, user, prepared, tool_name, args)
+                content = await execute_single_tool(
+                    db,
+                    user,
+                    prepared,
+                    tool_name,
+                    args,
+                    conversation_id=conversation_id,
+                    run_id=run_id,
+                )
                 executed += 1
                 await record_invocation(
                     db,
