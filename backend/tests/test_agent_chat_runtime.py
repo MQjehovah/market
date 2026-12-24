@@ -43,6 +43,27 @@ def _agent_with_deps_zip(name: str, deps: list[dict]) -> bytes:
     )
 
 
+def _agent_with_runtime_zip(
+    name: str, deps: list[dict], runtime: dict
+) -> bytes:
+    return _zip(
+        {
+            "plugin.json": json.dumps(
+                {
+                    "name": name,
+                    "description": "测试人设",
+                    "dependencies": deps,
+                    "runtime": runtime,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            f"agents/{name}.md": (
+                f"---\nname: {name}\ndescription: 测试人设\n---\n你是{name}，负责测试。"
+            ).encode("utf-8"),
+        }
+    )
+
+
 def _parse_sse(text: str) -> list[dict]:
     events = []
     for block in text.split("\n\n"):
@@ -620,3 +641,204 @@ async def test_conversation_rename_and_delete(
         f"/api/runtime/conversations/{conv_id}/messages", headers=admin_headers
     )
     assert r.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_custom_runtime_max_iterations_and_context_stats(
+    client, publisher_headers, admin_headers, monkeypatch
+):
+    persona = "runtime-limit-agent"
+    await _publish_capability(
+        client,
+        publisher_headers,
+        admin_headers,
+        persona,
+        "agent",
+        _agent_with_runtime_zip(persona, [], {"loop": {"max_iterations": 2}}),
+    )
+    _fake_credentials(monkeypatch)
+    calls = {"n": 0}
+
+    async def fake_chat(messages, tools, *, client=None):
+        calls["n"] += 1
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"call_{calls['n']}",
+                                "type": "function",
+                                "function": {
+                                    "name": "不存在的工具",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+    async def fake_stream(messages, tools, *, on_event=None, emit_tokens=True, client=None):
+        data = await fake_chat(messages, tools, client=client)
+        return data["choices"][0]["message"]
+
+    monkeypatch.setattr(agent_runner, "_chat_completion", fake_chat)
+    monkeypatch.setattr(agent_runner, "_chat_completion_stream", fake_stream)
+    r = await client.post(
+        f"/api/runtime/agents/{persona}/conversations",
+        headers=admin_headers,
+        json={"title": "轮数测试"},
+    )
+    conv_id = r.json()["id"]
+    r = await client.post(
+        f"/api/runtime/conversations/{conv_id}/messages?stream=true",
+        headers=admin_headers,
+        json={"message": "一直调工具"},
+    )
+    assert r.status_code == 200, r.text
+    events = _parse_sse(r.text)
+    context_events = [e for e in events if e.get("type") == "context_stats"]
+    assert len(context_events) == 2
+    stats = context_events[0]["stats"]
+    assert "estimated_tokens" in stats and "max_tokens" in stats
+    done = next(e for e in events if e["type"] == "done")
+    assert calls["n"] == 2
+    assert "最大工具调用轮数" in done["result"]["output"]
+
+
+@pytest.mark.asyncio
+async def test_require_approval_resume_survives_context_compression(
+    client, publisher_headers, admin_headers, monkeypatch
+):
+    skill_name = "compressed-approval-skill"
+    marker = "压缩后审批才执行的技能正文"
+    await _publish_capability(
+        client, publisher_headers, admin_headers, skill_name, "skill", _skill_zip(skill_name, marker)
+    )
+    persona = "compressed-approval-agent"
+    await _publish_capability(
+        client,
+        publisher_headers,
+        admin_headers,
+        persona,
+        "agent",
+        _agent_with_runtime_zip(
+            persona,
+            [{"name": skill_name, "type": "skill", "version": "1.0.0"}],
+            {"context": {"max_tokens": 200, "compress_ratio": 0.0, "sliding_window_size": 2}},
+        ),
+    )
+    _fake_credentials(monkeypatch)
+    r = await client.put(
+        "/api/admin/tool-policies",
+        headers=admin_headers,
+        json={
+            "agent_name": persona,
+            "tool_name": "skill",
+            "effect": "require_approval",
+        },
+    )
+    assert r.status_code == 200, r.text
+
+    state = {"approval_phase": False, "tool_contents": [], "resume_messages": []}
+
+    async def fake_chat(messages, tools, *, client=None):
+        if not state["approval_phase"]:
+            return {"choices": [{"message": {"role": "assistant", "content": "普通回答"}}]}
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        if tool_msgs:
+            state["resume_messages"] = [dict(m) for m in messages]
+        if not tool_msgs:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_compressed",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "skill",
+                                        "arguments": json.dumps({"skill": skill_name}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        state["tool_contents"].extend(m["content"] for m in tool_msgs)
+        return {"choices": [{"message": {"role": "assistant", "content": "审批后完成"}}]}
+
+    async def fake_stream(messages, tools, *, on_event=None, emit_tokens=True, client=None):
+        data = await fake_chat(messages, tools, client=client)
+        return data["choices"][0]["message"]
+
+    monkeypatch.setattr(agent_runner, "_chat_completion", fake_chat)
+    monkeypatch.setattr(agent_runner, "_chat_completion_stream", fake_stream)
+    r = await client.post(
+        f"/api/runtime/agents/{persona}/conversations",
+        headers=admin_headers,
+        json={"title": "压缩审批测试"},
+    )
+    conv_id = r.json()["id"]
+    for i in range(3):
+        r = await client.post(
+            f"/api/runtime/conversations/{conv_id}/messages",
+            headers=admin_headers,
+            json={"message": f"历史问题{i}"},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["output"] == "普通回答"
+
+    state["approval_phase"] = True
+    r = await client.post(
+        f"/api/runtime/conversations/{conv_id}/messages?stream=true",
+        headers=admin_headers,
+        json={"message": "需要审批的问题"},
+    )
+    assert r.status_code == 200, r.text
+    events = _parse_sse(r.text)
+    context_events = [e for e in events if e.get("type") == "context_stats"]
+    assert any(e["stats"].get("compressed") for e in context_events)
+    done = next(e for e in events if e["type"] == "done")
+    assert done["result"]["status"] == "waiting_approval"
+    approvals = done["result"]["approvals"]
+    assert approvals and approvals[0]["tool_name"] == "skill"
+
+    r = await client.post(
+        f"/api/runtime/approvals/{approvals[0]['id']}/decide",
+        headers=admin_headers,
+        json={"approved": True, "comment": "允许"},
+    )
+    assert r.status_code == 200, r.text
+    decided = r.json()
+    assert decided["run"]["status"] == "completed"
+    assert decided["run"]["output"] == "审批后完成"
+    assert any(marker in content for content in state["tool_contents"])
+    resumed = state["resume_messages"]
+    declared_ids = {
+        call["id"]
+        for message in resumed
+        if message.get("role") == "assistant"
+        for call in (message.get("tool_calls") or [])
+    }
+    tool_ids = [
+        message["tool_call_id"]
+        for message in resumed
+        if message.get("role") == "tool"
+    ]
+    assert tool_ids and all(tool_id in declared_ids for tool_id in tool_ids)
+
+    r = await client.get(
+        f"/api/runtime/conversations/{conv_id}/messages", headers=admin_headers
+    )
+    assert r.status_code == 200, r.text
+    roles = [m["role"] for m in r.json()["messages"]]
+    assert roles[-2:] == ["user", "assistant"]

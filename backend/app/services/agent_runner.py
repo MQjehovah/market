@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import json
 import logging
@@ -22,13 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models import Capability, User
-from app.services.mcp_bridge import MCPBridge
-from app.services.agent_editor import read_prompt_deps
-from app.services.mcp_gateway import load_gateway_config_by_name
 from app.services.marketplace import (
-    _resolve_manifest,
-    invoke_tool,
-    record_usage,
     resolve_capability,
 )
 
@@ -468,6 +461,7 @@ def _system_prompt(cap: Capability, prompt: str, runtime: dict) -> str:
     return system
 
 
+
 async def run_agent(
     db: AsyncSession,
     user: User,
@@ -522,257 +516,15 @@ async def _run_agent_llm(
     extra_deps: list[dict[str, str]] | None = None,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
-    await _emit(on_event, {"type": "status", "phase": "resolving_deps"})
-    prompt, deps = read_prompt_deps(cap)
-    runtime = await _resolve_manifest(db, user, deps or [])
-    # 工作流 agent 节点内联绑定的额外能力（并入专家包依赖）
-    if extra_deps:
-        extra = await _resolve_manifest(db, user, extra_deps)
-        for bucket in ("tools", "skills", "mcps"):
-            seen = {x.get("name") for x in runtime.get(bucket) or []}
-            for item in extra.get(bucket) or []:
-                if item.get("name") not in seen:
-                    runtime.setdefault(bucket, []).append(item)
+    """兼容入口：无状态执行委托给通用 AgentRuntime。"""
+    from app.services.agent_runtime.service import run_stateless_agent
 
-    embedded = _embedded_skill_bodies(cap)
-    seen_skills = {item.get("name") for item in runtime.get("skills") or []}
-    for skill_name in embedded:
-        if skill_name not in seen_skills:
-            runtime.setdefault("skills", []).append(
-                {"name": skill_name, "version": cap.version, "embedded": True}
-            )
-
-    async def _gateway_loader(name: str):
-        try:
-            return await load_gateway_config_by_name(db, name)
-        except Exception:  # noqa: BLE001
-            return None
-
-    owner = f"user:{getattr(user, 'id', '') or ''}"
-    bridge = MCPBridge(gateway_loader=_gateway_loader, owner_key=owner)
-    from app.services.capability_secrets import (
-        is_service_identity,
-        is_user_bound,
-        is_user_only,
-        resolve_capability_env,
-        resolve_user_bound_env_for,
+    return await run_stateless_agent(
+        db,
+        user,
+        cap,
+        task_text,
+        max_iterations=max_iterations,
+        extra_deps=extra_deps,
+        on_event=on_event,
     )
-
-    llm_client: httpx.AsyncClient | None = None
-    try:
-        # DB 会话不可并发：先串行解析凭据，再并行握手连接
-        prepared: list[tuple[str, Any, dict[str, str], dict[str, str]]] = []
-        mcp_info: list[dict[str, Any]] = []
-        for m in runtime.get("mcps") or []:
-            try:
-                mcp_cap = await resolve_capability(db, user, m["name"])
-                # 平台轨：注入该能力名的平台密钥（与调用者身份无关）；user 级能力
-                # 按身份取执行凭据（服务令牌→平台；用户令牌→个人凭据 fail-closed；
-                # user_only 平台身份一律拒绝）
-                cap_env = await resolve_capability_env(db, mcp_cap.name)
-                user_env: dict[str, str] = {}
-                if is_user_bound(mcp_cap):
-                    if is_user_only(mcp_cap) and is_service_identity(user):
-                        mcp_info.append(
-                            {
-                                "name": m["name"],
-                                "connected": False,
-                                "error": "该能力仅支持按用户身份执行（不提供平台兜底）",
-                            }
-                        )
-                        continue
-                    user_env, missing = await resolve_user_bound_env_for(
-                        db, mcp_cap, user, platform_env=cap_env
-                    )
-                    if missing:
-                        mcp_info.append(
-                            {
-                                "name": m["name"],
-                                "connected": False,
-                                "error": "按用户身份执行，缺少必需凭据："
-                                + "、".join(missing),
-                            }
-                        )
-                        continue
-                    from app.services.self_env import self_env_overlay
-
-                    user_env = {**user_env, **self_env_overlay(user)}
-                prepared.append((m["name"], mcp_cap, cap_env, user_env))
-            except Exception as exc:  # noqa: BLE001
-                mcp_info.append({"name": m["name"], "connected": False, "error": str(exc)[:200]})
-
-        sem = asyncio.Semaphore(4)
-
-        async def _connect_one(
-            name: str, mcp_cap: Any, cap_env: dict[str, str], user_env: dict[str, str]
-        ) -> dict[str, Any]:
-            await _emit(
-                on_event,
-                {"type": "status", "phase": "connecting_mcp", "detail": name},
-            )
-            async with sem:
-                try:
-                    return await bridge.connect_capability(
-                        name, mcp_cap, env=cap_env, user_env=user_env
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    return {"name": name, "connected": False, "error": str(exc)[:200]}
-
-        if prepared:
-            connected = await asyncio.gather(
-                *[_connect_one(n, c, e, u) for n, c, e, u in prepared]
-            )
-            mcp_info.extend(connected)
-
-        runtime["mcp_connected"] = mcp_info
-        runtime["mcp_tools"] = bridge.tool_names
-        await _emit(on_event, {"type": "status", "phase": "ready"})
-
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _system_prompt(cap, prompt, runtime)},
-            {"role": "user", "content": task_text},
-        ]
-        tools = _tool_defs(runtime) + bridge.tool_defs
-        skill_def = _skill_tool_def(runtime.get("skills") or [])
-        if skill_def:
-            tools.append(skill_def)
-        from app.services.runtime_settings import agent_max_iterations as _runtime_max_iters
-
-        iterations = max_iterations or _runtime_max_iters() or DEFAULT_MAX_ITERATIONS
-        tool_calls = 0
-        steps: list[dict[str, Any]] = []
-        stream_mode = on_event is not None
-        llm_client = httpx.AsyncClient(timeout=300)
-
-        for round_idx in range(1, iterations + 1):
-            await _emit(on_event, {"type": "round_start", "round": round_idx})
-            if stream_mode:
-                message = await _chat_completion_stream(
-                    messages,
-                    tools,
-                    on_event=on_event,
-                    emit_tokens=True,
-                    client=llm_client,
-                )
-            else:
-                data = await _chat_completion(messages, tools, client=llm_client)
-                choice = (data.get("choices") or [{}])[0]
-                message = choice.get("message") or {}
-            tool_calls_msg = message.get("tool_calls")
-            if tool_calls_msg:
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": message.get("content") or "",
-                        "tool_calls": tool_calls_msg,
-                    }
-                )
-                for tc in tool_calls_msg:
-                    fn = tc.get("function") or {}
-                    tool_name = fn.get("name", "")
-                    try:
-                        args = json.loads(fn.get("arguments") or "{}")
-                    except ValueError:
-                        args = {}
-                    args_clip = _clip(json.dumps(args, ensure_ascii=False))
-                    steps.append(
-                        {
-                            "kind": "call",
-                            "name": tool_name,
-                            "arguments": args_clip,
-                            "reasoning": _clip(message.get("content") or ""),
-                        }
-                    )
-                    await _emit(
-                        on_event,
-                        {"type": "tool_start", "name": tool_name, "arguments": args_clip},
-                    )
-                    try:
-                        from app.services.tool_governance import resolve_tool_effect
-
-                        effect = await resolve_tool_effect(db, cap.name, tool_name)
-                        if effect == "deny":
-                            content = json.dumps(
-                                {"ok": False, "error": f"工具调用被策略禁止：{tool_name}"},
-                                ensure_ascii=False,
-                            )
-                        elif effect == "require_approval":
-                            content = json.dumps(
-                                {
-                                    "ok": False,
-                                    "error": (
-                                        "工具调用需要人工审批，请使用 Market 会话运行时"
-                                        f"或审批中心后重试：{tool_name}"
-                                    ),
-                                },
-                                ensure_ascii=False,
-                            )
-                        elif tool_name == "skill":
-                            content = await _activate_skill(db, user, args, embedded)
-                        elif bridge.has_tool(tool_name):
-                            content = await bridge.call(tool_name, args)
-                        else:
-                            try:
-                                tool_cap = await resolve_capability(db, user, tool_name)
-                            except HTTPException as exc:
-                                if exc.status_code == 404:
-                                    names = ", ".join(sorted(bridge.tool_names)[:30]) or "（无）"
-                                    raise HTTPException(
-                                        exc.status_code,
-                                        f"工具 {tool_name} 不存在；可用工具：{names}",
-                                    ) from exc
-                                raise
-                            result = await invoke_tool(db, user, tool_cap, args)
-                            content = json.dumps(result, ensure_ascii=False)
-                    except HTTPException as exc:
-                        content = json.dumps({"error": str(exc.detail)}, ensure_ascii=False)
-                    # steps 用短 clip；写入对话的 content 单独限长，防止后续回合上下文膨胀
-                    result_clip = _clip(content)
-                    steps.append({"kind": "result", "name": tool_name, "result": result_clip})
-                    await _emit(
-                        on_event,
-                        {"type": "tool_result", "name": tool_name, "result": result_clip},
-                    )
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.get("id", ""),
-                            "content": _clip(content, MESSAGE_TOOL_CLIP),
-                        }
-                    )
-                    tool_calls += 1
-                continue
-
-            output = message.get("content") or ""
-            steps.append({"kind": "output", "output": _clip(output)})
-            await record_usage(
-                db, user, cap, "agent_run", {"task": task_text[:500], "tool_calls": tool_calls}
-            )
-            await db.commit()
-            return {
-                "mode": "llm",
-                "output": output,
-                "runtime": runtime,
-                "tool_calls": tool_calls,
-                "steps": steps,
-            }
-
-        await record_usage(
-            db,
-            user,
-            cap,
-            "agent_run",
-            {"task": task_text[:500], "tool_calls": tool_calls, "truncated": True},
-        )
-        await db.commit()
-        return {
-            "mode": "llm",
-            "output": f"（达到最大迭代次数 {iterations}，任务未完成）",
-            "runtime": runtime,
-            "tool_calls": tool_calls,
-            "steps": steps,
-        }
-    finally:
-        if llm_client is not None:
-            await llm_client.aclose()
-        await bridge.close()

@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-from types import SimpleNamespace
-
 import pytest
 
 from app.services import workflow_cancel, workflow_obs
@@ -53,8 +50,11 @@ async def test_execute_template_records_metrics(tmp_path, monkeypatch):
 
     url = f"sqlite+aiosqlite:///{tmp_path / 'wf.db'}"
     engine = create_async_engine(url, connect_args={"check_same_thread": False})
-    dbmod.engine = engine
-    dbmod.SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+    # 临时替换全局引擎，测试结束后由 monkeypatch 恢复
+    monkeypatch.setattr(dbmod, "engine", engine)
+    monkeypatch.setattr(
+        dbmod, "SessionLocal", async_sessionmaker(engine, expire_on_commit=False)
+    )
     async with engine.begin() as conn:
         await conn.run_sync(dbmod.Base.metadata.create_all)
 
