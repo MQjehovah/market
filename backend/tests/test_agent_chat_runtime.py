@@ -744,12 +744,14 @@ async def test_require_approval_resume_survives_context_compression(
     )
     assert r.status_code == 200, r.text
 
-    state = {"approval_phase": False, "tool_contents": []}
+    state = {"approval_phase": False, "tool_contents": [], "resume_messages": []}
 
     async def fake_chat(messages, tools, *, client=None):
         if not state["approval_phase"]:
             return {"choices": [{"message": {"role": "assistant", "content": "普通回答"}}]}
         tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        if tool_msgs:
+            state["resume_messages"] = [dict(m) for m in messages]
         if not tool_msgs:
             return {
                 "choices": [
@@ -820,6 +822,19 @@ async def test_require_approval_resume_survives_context_compression(
     assert decided["run"]["status"] == "completed"
     assert decided["run"]["output"] == "审批后完成"
     assert any(marker in content for content in state["tool_contents"])
+    resumed = state["resume_messages"]
+    declared_ids = {
+        call["id"]
+        for message in resumed
+        if message.get("role") == "assistant"
+        for call in (message.get("tool_calls") or [])
+    }
+    tool_ids = [
+        message["tool_call_id"]
+        for message in resumed
+        if message.get("role") == "tool"
+    ]
+    assert tool_ids and all(tool_id in declared_ids for tool_id in tool_ids)
 
     r = await client.get(
         f"/api/runtime/conversations/{conv_id}/messages", headers=admin_headers

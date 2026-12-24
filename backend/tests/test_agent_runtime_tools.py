@@ -102,3 +102,14 @@ async def test_prepare_runtime_loads_definition_and_context_manager(
             assert "admin" in prepared.system_dynamic or "管理员" in prepared.system_dynamic
         finally:
             await prepared.bridge.close()
+
+
+def test_user_context_uses_work_id_not_username():
+    from types import SimpleNamespace
+
+    from app.services.agent_runtime.tools import _user_context_text
+
+    text = _user_context_text(
+        SimpleNamespace(name="张三", username="zhangsan", work_id="E12345")
+    )
+    assert "张三" in text and "E12345" in text and "zhangsan" not in text

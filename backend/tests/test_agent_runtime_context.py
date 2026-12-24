@@ -92,3 +92,50 @@ async def test_summary_fn_fallback_on_error_and_orphan_tool_messages():
     cm = ContextManager(ContextConfig(max_tokens=10, sliding_window_size=1), summary_fn=boom)
     out, stats = await cm.compress_if_needed(msgs)
     assert stats.compressed is True and out
+
+
+def test_context_collapse_skips_when_head_and_tail_cover_content():
+    content = "中" * 700
+    out = context_collapse(
+        [{"role": "assistant", "content": content}],
+        threshold=500,
+        head=500,
+        tail=300,
+    )
+    assert out[0]["content"] == content
+
+
+def test_sliding_window_multi_tool_batch_has_no_orphan_tool_messages():
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}]},
+        {"role": "tool", "tool_call_id": "a", "content": "结果A"},
+        {"role": "tool", "tool_call_id": "b", "content": "结果B"},
+    ]
+    out = sliding_window(msgs, window_size=2)
+    declared = {
+        call["id"]
+        for m in out
+        if m.get("role") == "assistant"
+        for call in (m.get("tool_calls") or [])
+    }
+    for m in out:
+        if m.get("role") == "tool":
+            assert m.get("tool_call_id") in declared
+
+
+@pytest.mark.asyncio
+async def test_context_manager_summary_success_and_empty_history():
+    async def summarize(_messages):
+        return "压缩摘要"
+
+    cm = ContextManager(ContextConfig(max_tokens=10, sliding_window_size=10), summary_fn=summarize)
+    messages = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u" * 500},
+    ]
+    out, stats = await cm.compress_if_needed(messages)
+    assert "llm_summary" in stats.layers
+    assert any("压缩摘要" in str(m.get("content")) for m in out)
+    empty, empty_stats = await cm.compress_if_needed([])
+    assert empty == [] and empty_stats.compressed is False

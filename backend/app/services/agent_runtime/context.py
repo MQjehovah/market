@@ -283,7 +283,10 @@ def context_collapse(
         if not isinstance(content, str) or len(content) <= threshold:
             result.append(message)
             continue
-        omitted = max(0, len(content) - head - tail)
+        omitted = len(content) - head - tail
+        if omitted <= 0:
+            result.append(message)
+            continue
         folded = (
             content[:head]
             + f"\n...（已折叠 {omitted} 字符）...\n"

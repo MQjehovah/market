@@ -172,7 +172,7 @@ async def run_stateless_agent(
             user,
             cap,
             prepared,
-            run_id=f"task:{uuid.uuid4()}",
+            run_id=str(uuid.uuid4()),
             conversation_id="",
             run=None,
             conversation=None,

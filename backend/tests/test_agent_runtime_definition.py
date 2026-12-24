@@ -74,3 +74,24 @@ def test_load_agent_definition_reads_runtime_from_plugin_json(monkeypatch):
     assert d.prompt == "你是 demo"
     assert d.runtime.loop.strategy == "reflective"
     assert d.runtime.loop.max_iterations == 3
+
+
+def test_runtime_config_non_dict_and_malformed_sections_fallback():
+    assert parse_runtime_config("oops") == RuntimeConfig()
+    assert parse_runtime_config({"loop": "bad", "context": "bad"}) == RuntimeConfig()
+
+
+def test_dependency_without_type_is_preserved(monkeypatch):
+    files = {
+        "plugin.json": json.dumps(
+            {
+                "name": "demo",
+                "dependencies": [{"name": "skill-x"}],
+            }
+        ).encode("utf-8"),
+        "agents/demo.md": "---\nname: demo\n---\n你是 demo".encode("utf-8"),
+    }
+    monkeypatch.setattr(defmod, "read_capability_files", lambda cap: files)
+    cap = SimpleNamespace(name="demo", version="1.0.0", description="demo")
+    d = load_agent_definition(cap)
+    assert d.dependencies == [{"name": "skill-x", "type": "", "version": ""}]

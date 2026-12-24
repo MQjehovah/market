@@ -224,7 +224,7 @@ def load_agent_definition(cap: Any) -> AgentDefinition:
             "version": str(d.get("version") or ""),
         }
         for d in deps
-        if isinstance(d, dict) and d.get("name") and d.get("type")
+        if isinstance(d, dict) and d.get("name")
     ]
     return AgentDefinition(
         name=cap.name,

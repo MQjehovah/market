@@ -59,6 +59,21 @@ def _merge_runtime_buckets(target: dict[str, Any], extra: dict[str, Any]) -> Non
                 target.setdefault(bucket, []).append(item)
 
 
+def _user_context_text(user: Any) -> str:
+    """当前用户展示文本：显示名优先，工号取 User.work_id，不回退 username。"""
+    if user is None:
+        return ""
+    name = str(getattr(user, "name", "") or "").strip()
+    work_id = str(getattr(user, "work_id", "") or "").strip()
+    username = str(getattr(user, "username", "") or "").strip()
+    label = name or work_id or username
+    if not label:
+        return ""
+    if work_id and work_id != label:
+        return f"当前用户：{label}（工号：{work_id}）"
+    return f"当前用户：{label}"
+
+
 async def prepare_runtime(
     db: AsyncSession,
     user: Any,
@@ -155,16 +170,7 @@ async def prepare_runtime(
             tools.append(skill_def)
 
         system_static = agent_runner._system_prompt(cap, definition.prompt, runtime)
-        user_name = str(getattr(user, "name", "") or getattr(user, "username", "") or "")
-        work_id = str(getattr(user, "username", "") or "")
-        dynamic_parts: list[str] = []
-        if user_name or work_id:
-            label = user_name or work_id
-            if work_id and work_id != label:
-                dynamic_parts.append(f"当前用户：{label}（工号：{work_id}）")
-            else:
-                dynamic_parts.append(f"当前用户：{label}")
-        system_dynamic = "\n".join(dynamic_parts)
+        system_dynamic = _user_context_text(user)
         return PreparedRuntime(
             definition=definition,
             runtime=runtime,
