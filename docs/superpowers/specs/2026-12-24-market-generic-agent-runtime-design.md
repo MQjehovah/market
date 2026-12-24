@@ -19,11 +19,11 @@ Market 已有 Agent Runtime v1（`agent_chat.py` + `agent_runner.py`），支持
 
 ## 2. 目标
 
-- **通用运行时**：会话、上下文装配、ReAct/Reflective/Team 循环、工具执行、审批暂停恢复、事件流、记忆、反思统一复用。
+- **通用运行时**：会话、上下文装配、ReAct/Reflective/Team 循环、工具执行、审批暂停恢复、事件流、记忆、反思统一复用；所有入口（会话、零号员工、编程 Agent、A2A、`/tasks`、工作流 Agent 节点、触发器）最终都通过内部 `AgentRuntime` 执行，原对外契约由适配层保持兼容。
 - **声明式 Agent**：人格、工具集、模型能力、循环策略、记忆与反思配置都写在能力包中并随版本管理。
 - **上下文管理**：稳定的静态前缀、动态上下文、分层压缩、滚动摘要、记忆召回、上下文用量审计。
 - **记忆与反思**：按用户 + Agent 隔离的长期记忆；任务结束后异步反思，沉淀 failure_lesson / correction / reflection。
-- **LLM 也是能力**：新增 `llm` 能力类型，所有模型调用经 LLM 能力执行器统一走 Gateway；Token 用量/配额/计费仍由 Gateway 统一产出，Market 不自行计费。
+- **LLM 也是能力**：新增 `llm` 能力类型，所有模型调用经 LLM 能力执行器统一走 Gateway；个人用户使用其个人 Gateway 密钥（辅助调用同规则），Token 用量/配额/计费仍由 Gateway 统一产出，Market 不自行计费。
 - **编程 Agent**：在 Market 中实现内置编程 Agent，迁移原 `Coding(开发)` 人设、技能、工具集与团队流水线，并具备隔离代码工作区。
 - **快速搭建**：Market 前端提供创建 Agent 向导（人格/工具集/模型/循环/记忆/反思/试聊），保存为能力包草稿；公开上架复用现有审核流程。
 - **兼容性**：现有 `/api/runtime/agents/{name}/conversations`、A2A、`/tasks`、工作流和桌面/IM 客户端接口保持兼容。
@@ -130,7 +130,7 @@ Loader       (Prompt/压缩)   (React/Reflect/ (MCP/工具/    (读写/召回/�
 - **ContextManager**：Prompt 分层、历史压缩、摘要、记忆注入、token 预算和统计。
 - **LoopEngine**：统一 `step`（调用 LLM → 解析 content/tool_calls → 执行工具 → 回写）；在此之上实现 React/Reflective/Team 策略。
 - **ToolRuntime**：复用 `MCPBridge`、市场工具、技能、内置工具；统一执行 ToolPolicy（allow/deny/require_approval）、审批检查点、并发上限、超限结果处理、失败记录和审计。
-- **LLMCapabilityExecutor**：解析 LLM 能力、选择凭据（平台/用户网关密钥）、只向 Gateway 发起调用、收集 streaming usage/请求 ID。
+- **LLMCapabilityExecutor**：解析 LLM 能力、选择凭据（按运行身份：个人用户用个人 Gateway 密钥，平台服务身份用平台密钥）、只向 Gateway 发起调用、收集 streaming usage/请求 ID。
 - **MemoryService / ReflectionService**：长期记忆、会话摘要、任务反思。
 - **EventBus**：保留现有 SSE 兼容事件（`round_start/token/reasoning/tool_start/tool_result/approval_required/done/error`），新增 `context_stats`、`memory_updated`、`reflection` 等事件。
 
@@ -189,7 +189,8 @@ Loader       (Prompt/压缩)   (React/Reflect/ (MCP/工具/    (读写/召回/�
   - 输出：结构化 JSON（失败原因、用户纠正、可复用经验/知识）；
   - 写入 `agent_reflections` 与 `agent_memory_items`（可配置 `save_to_memory`）；
 - 失败工具调用和连续错误即时记录 `failure_lesson`；
-- 单次反思有独立预算与超时，失败只告警；后台任务纳入进程生命周期管理和测试可控开关。
+- 单次反思有独立预算与超时，失败只告警；反思/摘要/记忆抽取作为 `agent_background_jobs` 持久化任务执行（重启可恢复、多 worker 幂等），测试提供可控开关；
+- 任务持久化运行身份与凭据引用，后台执行时按原用户规则获取个人 Gateway 密钥（个人用户不静默回退平台密钥）。
 
 ### 8.2 Reflective Loop
 
@@ -212,14 +213,17 @@ Market 增加能力类型 `llm`（复用 `capabilities` 表的 `type` 字段，�
 ### 9.2 统一走 Gateway
 
 - `LLMCapabilityExecutor` 是运行时唯一调用模型的地方，内部始终请求 Gateway 的 OpenAI 兼容接口（`/v1/chat/completions`）；
-- 凭据选择：
-  - 平台默认：服务配置的网关基地址/密钥；
-  - 用户个人：该用户在网关/SSO 下的个人网关密钥（仍走 Gateway 统一鉴权、限额、计量）；
+- **模型目录以 Gateway 为准**：`llm` 能力只声明 Gateway 已有模型（模型 ID/名称、窗口、能力标签等元数据）；Market 在保存/发布 `llm` 能力时向 Gateway 模型目录校验，不负责向厂商配置或托管模型 key；
+- 凭据选择（已确认）：
+  - **个人用户的运行**：使用该用户自己的个人 Gateway 密钥；缺失时直接失败并提示用户配置/登录网关获取个人密钥，不静默回退平台密钥；
+  - **辅助 LLM 调用**（滚动摘要、上下文压缩摘要、任务反思、记忆抽取等）沿用所属运行用户的同一规则并归属同一用户/Agent 运行；
+  - 平台服务身份/系统后台任务使用平台默认网关密钥；
 - 不允许 Agent 配置直连第三方模型地址；能力包只能引用 LLM 能力名；
 - Token 用量/配额/费用仍由 **Gateway 统一产出**：
   - Market 透传流式 `usage`（若 Gateway 在末尾 chunk/响应头提供），记录 Gateway 请求 ID、模型能力标识、出口模型名；
   - Market 不自行计算费用、不做二次计费；运行记录中的 usage 仅作为展示/审计引用；
-  - 若 Gateway 未返回 usage，Market 记录「未提供」，不用本地估算值替代计费口径。
+  - 若 Gateway 未返回 usage，Market 记录「未提供」，不用本地估算值替代计费口径；
+  - 后台任务需先持久化运行身份与凭据引用（见 §11），避免请求结束后无凭据可用。
 
 ## 10. 编程 Agent（Coding）在 Market 的落地
 
@@ -245,8 +249,9 @@ Market 内置工具（受 ToolPolicy/审批/审计约束）：
 ### 10.3 代码工作区与隔离
 
 - 每个用户 + 会话拥有独立工作区（Market 数据目录下 workspace 或独立卷），支持 `git clone` 接入代码仓库；
-- 文件工具做路径越界校验；Git 工具限制在工作区内；
-- `terminal/shell` 不在 Market 主容器执行，交给独立 `coding-runner` 隔离容器/worker：按任务创建/复用、超时与资源限制、命令输出截断、退出清理；
+- **执行载体**：部署独立的 `coding-runner` 服务（独立容器/服务，Docker Compose 内新增一个 service），Market 通过内部 HTTP 调用它，不向 Market 挂 Docker socket；`file`/`edit`/`patch`/`git`/`terminal` 等所有修改工作区的工具都在 `coding-runner` 内针对同一工作区执行，保证文件与 shell 看到一致目录；
+- 文件工具做路径越界校验；Git 工具限制在工作区内；`coding-runner` 带超时、资源限制、命令输出截断和会话结束清理；
+- **仓库权限与出网（已确认）**：Git 仓库访问权限与使用 Agent 的用户权限统一——Market 按当前用户 OBO/SSO/已授权的 Git 凭据为本次任务注入短期凭据，不使用独立于用户的平台通用仓库权限；`coding-runner` 仅放行白名单仓库及必要依赖源出网，凭据不落日志、任务结束即回收；
 - 后续可扩展连接远程开发机/桌面工作区；第一版默认 Market 托管工作区。
 
 ## 11. 数据模型变更
@@ -257,7 +262,8 @@ Market 内置工具（受 ToolPolicy/审批/审计约束）：
 - `agent_memory_proposals`：待审批的 global 记忆提案；
 - `agent_reflections`：`run_id`、`conversation_id`、`agent_name`、`user_id`、summary、lessons(JSON)、score、created_at；
 - `agent_conversation_summaries`：或扩展 `AgentConversation` 摘要字段，保存滚动摘要与更新时间；
-- `agent_context_snapshots`（可选）：记录每轮上下文分段统计，或直接写入 `AgentRun.state`/新增 JSON 列。
+- `agent_context_snapshots`（可选）：记录每轮上下文分段统计，或直接写入 `AgentRun.state`/新增 JSON 列；
+- `agent_background_jobs`：后台任务（会话摘要、任务反思、记忆抽取/通用知识提炼）的持久化队列表，字段含 `job_type`、`status`、`idempotency_key`、`payload`、`attempts`、`available_at`、`locked_by`、`locked_at`、`finished_at`；worker 通过 `FOR UPDATE SKIP LOCKED` 领取，保证重启后恢复和多 worker 下不重复执行。
 
 对现有表：
 
@@ -269,6 +275,9 @@ Market 内置工具（受 ToolPolicy/审批/审计约束）：
 
 ### 12.1 运行时 API（兼容现有）
 
+- 所有入口统一收口到内部 `AgentRuntime`：
+  - 会话式入口（零号员工、用户自建 Agent、编程 Agent、IM/桌面）：走会话 API 与持久化上下文/记忆；
+  - A2A、`/tasks`、工作流 Agent 节点、触发器：保留现有对外契约，通过适配层构造 `RunContext` 后调用同一 `AgentRuntime`；无状态运行默认使用临时运行上下文（不自动写会话记忆，除非 Agent 配置显式允许），其审批/拒绝仍按原有 fail-closed 语义处理；
 - 现有会话/消息/审批接口保持不变；
 - 扩展 SSE 事件：`context_stats`、`memory_updated`、`reflection`（客户端可忽略未知事件）；
 - 新增记忆/反思查询管理接口（当前用户或管理员）：
@@ -288,7 +297,7 @@ Market 内置工具（受 ToolPolicy/审批/审计约束）：
 
 1. **M1：Runtime 抽象与上下文管理**
    - 抽出 Definition Loader、RunContext、ContextManager、LoopEngine（ReAct 优先）、EventBus；
-   - 迁移现有会话仍走同一接口，保持零号员工与现有测试通过；
+   - 迁移现有会话走同一接口，并为 A2A/`/tasks`/工作流/触发器提供统一 Runtime 适配层，保持原契约与现有测试通过；
    - 实现三层压缩、预算统计、上下文事件。
 2. **M2：记忆与反思**
    - 表与 MemoryService、Learner/ReflectionService（后台任务与超时预算）、失败/纠正/反思写入、记忆注入与 API；
@@ -326,10 +335,21 @@ Market 内置工具（受 ToolPolicy/审批/审计约束）：
 - 编程 Agent：文件/编辑/Git/诊断工具、路径越界拒绝、隔离执行超时、团队审核回退；
 - 前端 `npm run build` 通过；生产部署后冒烟：零号员工会话、编程 Agent 会话、记忆/上下文查询、审批链路。
 
-## 16. 我的默认取舍（已与需求方确认）
+## 16. 已确认决策与默认取舍
 
-- 编程 Agent 的代码工作区默认由 Market 托管并支持 git clone 接入仓库；
+### 已确认（需求方）
+
+- 所有入口统一收口到通用 `AgentRuntime`，保留原接口契约和适配层；
+- 个人用户的模型调用和辅助调用使用个人 Gateway 密钥；平台服务身份/系统后台任务使用平台密钥；
+- Git 仓库访问权限与使用 Agent 的用户权限统一，不设独立的平台仓库权限；
+- 编程 Agent 的代码工作区由 Market 托管并支持 `git clone` 接入仓库；
 - 原 `agent/` 项目的 loop / 上下文压缩 / 记忆 / 反思 / 团队编排作为主要设计参考，不整体搬迁代码；
 - 所有 LLM 调用统一走 Gateway，Token 与计费口径由 Gateway 统一产出；
 - 第一版长期记忆先做结构化 + 关键词重排，不引入向量库；
 - 任何用户创建的 Agent 默认私有直接使用，公开到能力市场再走审核。
+
+### 设计默认（可实施时调整）
+
+- `llm` 能力以 Gateway 模型目录为唯一事实源，Market 只保存元数据、权限和引用，保存/发布时校验模型存在；
+- `coding-runner` 是独立部署服务，Market 不直接挂载 Docker socket；
+- 摘要/反思/记忆抽取走 `agent_background_jobs` 持久化任务表，支持重启恢复和多 worker 幂等领取。
