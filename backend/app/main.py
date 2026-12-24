@@ -66,14 +66,21 @@ async def lifespan(app: FastAPI):
         await session.commit()
     from app.services.workflow_triggers import start_scheduler, stop_scheduler
     from app.services.triggers import start_trigger_scheduler, stop_trigger_scheduler
+    from app.services.agent_runtime.background import (
+        start_job_worker,
+        stop_job_worker,
+    )
 
     if get_settings().workflow_scheduler_in_app:
         start_scheduler()
     if get_settings().trigger_scheduler_in_app:
         start_trigger_scheduler()
+    if get_settings().agent_background_jobs_in_app:
+        start_job_worker()
     try:
         yield
     finally:
+        await stop_job_worker()
         await stop_trigger_scheduler()
         await stop_scheduler()
         try:
