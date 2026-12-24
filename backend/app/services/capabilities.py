@@ -656,6 +656,25 @@ async def review_capability(
             from app.services.plugins import publish_plugin_components
 
             await publish_plugin_components(db, cap)
+        if cap.type == "workflow":
+            try:
+                from app.services.workflow_tokens import ensure_trigger_token
+                from app.services.workflows import load_workflow_definition
+
+                await db.refresh(cap, attribute_names=["artifacts"])
+                definition = load_workflow_definition(cap, require_nodes=False)
+                trig = definition.get("trigger") or {}
+                if isinstance(trig, dict) and str(trig.get("type") or "") == "webhook":
+                    await ensure_trigger_token(
+                        db,
+                        cap.name,
+                        legacy_token=str(trig.get("token") or ""),
+                        updated_by=reviewer.id,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("market.capabilities").warning(
+                    "工作流 %s 发布时初始化 Webhook 令牌失败: %s", cap.name, exc
+                )
         await _deprecate_other_published(db, cap)
         await _notify_subscribers(db, cap)
     elif cap.type == "plugin" and target in ("rejected", "returned"):
@@ -772,6 +791,7 @@ async def create_new_version(
         raise HTTPException(status.HTTP_409_CONFLICT, f"版本 {new_version} 已存在")
     new_cap = Capability(
         name=cap.name,
+        display_name=cap.display_name,
         description=cap.description,
         type=cap.type,
         version=new_version,

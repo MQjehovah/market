@@ -85,6 +85,7 @@ const trigger = reactive({
   enabled: true,
   inputText: '{}'
 })
+const rotatingToken = ref(false)
 const TRIGGER_LABELS = {
   none: '手动 / 被调用',
   webhook: 'Webhook',
@@ -111,7 +112,8 @@ function setTrigger(t) {
 
 function triggerToJson() {
   if (trigger.type === 'webhook') {
-    return { trigger: { type: 'webhook', token: trigger.token.trim() } }
+    // Webhook 令牌由后端生成并保存，不随 workflow.json 下发
+    return { trigger: { type: 'webhook' } }
   }
   if (trigger.type === 'gitlab') {
     return { trigger: { type: 'gitlab', token: trigger.token.trim() } }
@@ -134,6 +136,44 @@ function genToken() {
   const bytes = new Uint8Array(16)
   crypto.getRandomValues(bytes)
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+async function loadTriggerToken() {
+  if (trigger.type !== 'webhook' || !meta.id) {
+    if (trigger.type !== 'webhook') trigger.token = ''
+    return
+  }
+  try {
+    const res = await api.get(`/workflows/${meta.id}/trigger-token`)
+    trigger.token = res?.token || ''
+  } catch {
+    trigger.token = ''
+  }
+}
+
+async function rotateTriggerToken() {
+  if (!meta.id || rotatingToken.value) return
+  rotatingToken.value = true
+  error.value = ''
+  try {
+    const res = await api.post(`/workflows/${meta.id}/trigger-token/rotate`, {})
+    trigger.token = res?.token || ''
+    notice.value = 'Webhook Token 已重置，请同步更新调用方配置'
+  } catch (e) {
+    error.value = e.message || String(e)
+  } finally {
+    rotatingToken.value = false
+  }
+}
+
+async function copyTriggerToken() {
+  if (!trigger.token) return
+  try {
+    await navigator.clipboard.writeText(trigger.token)
+    notice.value = 'Webhook Token 已复制'
+  } catch {
+    error.value = '复制失败，请手动选择复制'
+  }
 }
 
 const triggerUrl = computed(() => {
@@ -585,6 +625,7 @@ async function load(id) {
     wfSettings.timeout_seconds = Number(wf.timeout_seconds) || 0
     setTrigger(wf.trigger || {})
     setPresentation(wf.presentation || {})
+    if (trigger.type === 'webhook') await loadTriggerToken()
     markWorkflowClean()
   } catch (e) {
     error.value = e.message
@@ -975,6 +1016,7 @@ async function save() {
       router.replace(`/workflows/${cap.id}/edit`)
       notice.value = '草稿已创建并保存'
     }
+    if (trigger.type === 'webhook') await loadTriggerToken()
     markWorkflowClean()
     return true
   } catch (e) {
@@ -1524,9 +1566,30 @@ function stateLabel(state) {
               </select>
             </div>
 
-            <template v-if="trigger.type === 'webhook' || trigger.type === 'gitlab'">
+            <template v-if="trigger.type === 'webhook'">
               <div class="field">
-                <label>{{ trigger.type === 'gitlab' ? 'GitLab Secret Token' : 'Webhook Token' }}</label>
+                <label>Webhook Token（后端管理）</label>
+                <div class="kv-row">
+                  <input :value="trigger.token" class="input" readonly placeholder="保存后由后端生成" />
+                  <button v-if="canEdit" class="btn btn-sm" type="button" :disabled="!trigger.token" @click="copyTriggerToken">复制</button>
+                  <button v-if="canEdit" class="btn btn-sm" type="button" :disabled="!meta.id || rotatingToken" @click="rotateTriggerToken">重置</button>
+                </div>
+                <div class="muted" style="font-size: 11px; margin-top: 4px">
+                  令牌由后端随机生成并加密保存，不随工作流包分发；重置后旧令牌立即失效。
+                </div>
+              </div>
+              <div v-if="triggerUrl" class="field">
+                <label>回调地址</label>
+                <div class="trigger-url">{{ triggerUrl }}</div>
+                <div class="muted" style="font-size: 11px; margin-top: 4px">
+                  POST 此地址，请求头 X-Workflow-Token，body {"input": {...}}。
+                </div>
+              </div>
+            </template>
+
+            <template v-else-if="trigger.type === 'gitlab'">
+              <div class="field">
+                <label>GitLab Secret Token</label>
                 <div class="kv-row">
                   <input v-model="trigger.token" class="input" :disabled="!canEdit" placeholder="点击生成或自定义" />
                   <button v-if="canEdit" class="btn btn-sm" type="button" @click="trigger.token = genToken()">生成</button>
@@ -1535,11 +1598,8 @@ function stateLabel(state) {
               <div v-if="triggerUrl" class="field">
                 <label>回调地址</label>
                 <div class="trigger-url">{{ triggerUrl }}</div>
-                <div v-if="trigger.type === 'gitlab'" class="muted" style="font-size: 11px; margin-top: 4px">
+                <div class="muted" style="font-size: 11px; margin-top: 4px">
                   GitLab 项目 Settings → Webhooks 填此 URL，Secret token 填上方值，勾选 Push / Merge request events。
-                </div>
-                <div v-else class="muted" style="font-size: 11px; margin-top: 4px">
-                  POST 此地址，请求头 X-Workflow-Token，body {"input": {...}}。
                 </div>
               </div>
             </template>
