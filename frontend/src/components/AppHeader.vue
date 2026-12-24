@@ -200,6 +200,13 @@ onUnmounted(() => {
           服务令牌
         </router-link>
         <router-link
+          to="/admin/tools"
+          class="nav-item"
+          :class="{ active: adminSection === 'tools' }"
+        >
+          工具策略与审计
+        </router-link>
+        <router-link
           to="/admin/runs"
           class="nav-item"
           :class="{ active: adminSection === 'runs' }"

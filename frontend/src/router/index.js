@@ -17,7 +17,8 @@ const ADMIN_TITLES = {
   caps: '能力管理',
   users: '用户管理',
   gateway: 'MCP 网关',
-  tokens: '服务令牌'
+  tokens: '服务令牌',
+  tools: '工具策略与审计'
 }
 
 function adminLanding(to) {
@@ -26,7 +27,7 @@ function adminLanding(to) {
   delete query.tab
   if (raw === 'debug') query.trial = '1'
   if (raw === 'listed') query.ctab = 'listed'
-  const sectionMap = { users: 'users', gateway: 'gateway', tokens: 'tokens', roles: 'users' }
+  const sectionMap = { users: 'users', gateway: 'gateway', tokens: 'tokens', tools: 'tools', roles: 'users' }
   const section = sectionMap[raw] || 'caps'
   return { path: `/admin/${section}`, query }
 }
