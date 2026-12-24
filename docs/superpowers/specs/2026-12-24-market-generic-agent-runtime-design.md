@@ -24,7 +24,7 @@ Market 已有 Agent Runtime v1（`agent_chat.py` + `agent_runner.py`），支持
 - **上下文管理**：稳定的静态前缀、动态上下文、分层压缩、滚动摘要、记忆召回、上下文用量审计。
 - **记忆与反思**：按用户 + Agent 隔离的长期记忆；任务结束后异步反思，沉淀 failure_lesson / correction / reflection。
 - **LLM 也是能力**：新增 `llm` 能力类型，所有模型调用经 LLM 能力执行器统一走 Gateway；个人用户使用其个人 Gateway 密钥（辅助调用同规则），Token 用量/配额/计费仍由 Gateway 统一产出，Market 不自行计费。
-- **编程 Agent**：在 Market 中实现内置编程 Agent，迁移原 `Coding(开发)` 人设、技能、工具集与团队流水线，并具备隔离代码工作区。
+- **编程 Agent**：与零号员工、用户自建 Agent 同构的内置 Agent 能力包，共用同一 `AgentRuntime`，仅绑定编程工具集、开发技能、人设、工作区执行后端和默认运行时配置；迁移原 `Coding(开发)` 人设、技能与团队流水线。
 - **快速搭建**：Market 前端提供创建 Agent 向导（人格/工具集/模型/循环/记忆/反思/试聊），保存为能力包草稿；公开上架复用现有审核流程。
 - **兼容性**：现有 `/api/runtime/agents/{name}/conversations`、A2A、`/tasks`、工作流和桌面/IM 客户端接口保持兼容。
 
@@ -123,7 +123,13 @@ Loader       (Prompt/压缩)   (React/Reflect/ (MCP/工具/    (读写/召回/�
 - 团队配置复用 `TEAM.md` + `agents/<角色>/PROMPT.md`，由 `loop.strategy=team` 激活。
 - Agent 编辑接口保存 `runtime` 到能力包；所有配置随能力版本发布/审核/回滚。
 
-### 5.2 运行时组件职责
+### 5.2 同构原则：没有「编程专用运行时」
+
+- Coding Agent、零号员工、用户自建 Agent 都是同一类 `AgentDefinition`，走同一个 `AgentRuntime` 和同一套循环/上下文/记忆/反思/LLM 能力/工具治理链路；
+- 差异只来自声明式配置与工具集：人格、技能、依赖的工具/MCP、`loop`/`memory`/`reflection`/`context` 配置；
+- `coding-runner` 只是编程工具（文件、Git、终端等）的隔离执行后端，不是另一套 Agent 运行时；模型循环始终在 Market 的通用 Runtime 内执行。
+
+### 5.3 运行时组件职责
 
 - **RunContext**：每次运行独立上下文（run_id、conversation_id、agent、user、凭据、策略、usage、状态、重试信息），使用 `ContextVar`/显式参数保证并发隔离。
 - **AgentRuntime**：负责输入清洗、加载定义、构建上下文、分发 LoopStrategy、汇总结果、落库、事件/审计。
@@ -225,31 +231,43 @@ Market 增加能力类型 `llm`（复用 `capabilities` 表的 `type` 字段，�
   - 若 Gateway 未返回 usage，Market 记录「未提供」，不用本地估算值替代计费口径；
   - 后台任务需先持久化运行身份与凭据引用（见 §11），避免请求结束后无凭据可用。
 
-## 10. 编程 Agent（Coding）在 Market 的落地
+## 10. 内置编程 Agent（Coding Agent）
 
-### 10.1 能力包
+### 10.1 定位：同构的内置 Agent，不是专用引擎
+
+编程 Agent 只是 Market 内置的一个 `coding` Agent 能力包，与零号员工、用户自建 Agent 完全同构：
+
+- 共用同一 `AgentRuntime`、`ContextManager`、`LoopEngine`、`ToolRuntime`、`MemoryService`、`ReflectionService`、LLM 能力与 Gateway 调用链路；
+- 同样受 `ToolPolicy`/`ToolApproval`/`ToolInvocation` 审计和权限控制；
+- 同样通过 `plugin.json.runtime` 配置模型、循环、上下文、记忆和反思；
+- 它与其他 Agent 的唯一区别是：人格提示词、绑定的开发技能、工具集（编程工具）、代码工作区执行后端和默认运行时配置不同；
+- 不存在独立于通用 Runtime 的「Coding 运行时」或专用循环实现；团队模式也只是选择通用 Runtime 的 `loop.strategy=team`。
+
+### 10.2 能力包
 
 发布内置 `coding`（显示名：编程 Agent/代码工程师）能力包：
 
 - 人设：迁移 `agent/config/agents/Coding(开发)` 的 PROMPT/TEAM 约定；
 - 技能：迁移 `config/agents/Coding(开发)/skills/` 下的开发技能（TDD、代码审查、上下文工程、调试、Git 流程、增量实现、性能优化等）；
-- 团队：`TEAM.md` + `agents/软件架构师|代码工程师|测试工程师/PROMPT.md`；`loop.strategy=team`，支持 `auto/lite/feedback` 等流水线策略，审核失败回退开发；
-- 默认 `loop.strategy=reflective`（单 Agent 回退路径），可按需开启团队。
+- 依赖：绑定 Market 的编程工具集（内置工具）及可选 `codegraph` 等 MCP；
+- 团队：`TEAM.md` + `agents/软件架构师|代码工程师|测试工程师/PROMPT.md`；开启时仅设置 `loop.strategy=team`，支持 `auto/lite/feedback` 等流水线策略，审核失败回退开发；
+- 默认 `loop.strategy=reflective`（单 Agent 回退路径），可按需开启团队；记忆/反思/上下文配置复用通用 schema。
 
-### 10.2 编程工具集
+### 10.3 编程工具集
 
-Market 内置工具（受 ToolPolicy/审批/审计约束）：
+作为 `ToolRuntime` 中的一类工具实现（与普通工具一样注册、授权、审批、审计）：
 
 - 文件/代码：`file`、`edit`、`patch`、`grep`、`glob`、`code_search`、`repo_map`、`code_diagnostics`；
 - Git/执行：`git`、`terminal`/`shell`（隔离执行）、`lsp`、`rename_symbol`；
-- 协作：`task`/子 Agent 调用；
+- 协作：`task`/子 Agent 调用（通用工具）；
 - 外部：`codegraph` 通过现有 Market `/api/runtime/code/*` OBO 转发；
 - 大结果遵循上下文治理：工具结果超出阈值时只回传摘要 + 引用，避免占满上下文。
 
-### 10.3 代码工作区与隔离
+### 10.4 代码工作区与工具执行后端
 
 - 每个用户 + 会话拥有独立工作区（Market 数据目录下 workspace 或独立卷），支持 `git clone` 接入代码仓库；
-- **执行载体**：部署独立的 `coding-runner` 服务（独立容器/服务，Docker Compose 内新增一个 service），Market 通过内部 HTTP 调用它，不向 Market 挂 Docker socket；`file`/`edit`/`patch`/`git`/`terminal` 等所有修改工作区的工具都在 `coding-runner` 内针对同一工作区执行，保证文件与 shell 看到一致目录；
+- **执行载体**：部署独立的 `coding-runner` 服务（独立容器/服务，Docker Compose 内新增一个 service），Market 通过内部 HTTP 调用它，不向 Market 挂 Docker socket；`coding-runner` 只负责执行编程工具（`file`/`edit`/`patch`/`git`/`terminal` 等），不包含 Agent 循环或模型调用；
+- `file`/`edit`/`patch`/`git`/`terminal` 等所有修改工作区的工具都在 `coding-runner` 内针对同一工作区执行，保证文件与 shell 看到一致目录；
 - 文件工具做路径越界校验；Git 工具限制在工作区内；`coding-runner` 带超时、资源限制、命令输出截断和会话结束清理；
 - **仓库权限与出网（已确认）**：Git 仓库访问权限与使用 Agent 的用户权限统一——Market 按当前用户 OBO/SSO/已授权的 Git 凭据为本次任务注入短期凭据，不使用独立于用户的平台通用仓库权限；`coding-runner` 仅放行白名单仓库及必要依赖源出网，凭据不落日志、任务结束即回收；
 - 后续可扩展连接远程开发机/桌面工作区；第一版默认 Market 托管工作区。
@@ -311,8 +329,8 @@ Market 内置工具（受 ToolPolicy/审批/审计约束）：
    - TEAM.md 解析、TeamOrchestrator、子 Agent 工具与团队事件；
    - 审批在团队/子 Agent 场景的上下文隔离。
 5. **M5：编程 Agent 与工作区**
-   - 迁移 `Coding(开发)` 人设/技能/团队，补齐 Market 内置编程工具；
-   - `coding-runner` 隔离执行、工作区/路径安全/Git 约束；
+   - 迁移 `Coding(开发)` 为内置 `coding` Agent 能力包（复用通用 Runtime，仅配置人格/技能/工具集/工作区执行后端）；
+   - 补齐 Market 内置编程工具及 `coding-runner` 工具执行后端、工作区/路径安全/Git 约束；
    - 发布内置 `coding` 能力并前端试聊。
 6. **M6：创建向导、零号员工迁移与部署**
    - Agent 创建向导、记忆/上下文调试 UI、模板；
@@ -340,6 +358,7 @@ Market 内置工具（受 ToolPolicy/审批/审计约束）：
 ### 已确认（需求方）
 
 - 所有入口统一收口到通用 `AgentRuntime`，保留原接口契约和适配层；
+- 编程 Agent 与其他 Agent 同构，共用同一 Runtime，仅人格、工具集和运行时配置不同；`coding-runner` 只是编程工具的执行后端；
 - 个人用户的模型调用和辅助调用使用个人 Gateway 密钥；平台服务身份/系统后台任务使用平台密钥；
 - Git 仓库访问权限与使用 Agent 的用户权限统一，不设独立的平台仓库权限；
 - 编程 Agent 的代码工作区由 Market 托管并支持 `git clone` 接入仓库；
