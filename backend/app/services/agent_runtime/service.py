@@ -22,7 +22,7 @@ from app.models import (
 from app.services import agent_runner
 from app.services.agent_runtime.background import enqueue_job
 from app.services.agent_runtime.definition import load_agent_definition
-from app.services.agent_runtime.loop import run_react_loop
+from app.services.agent_runtime.loop import dispatch_agent_loop
 from app.services.agent_runtime.memory import detect_correction, record_correction
 from app.services.agent_runtime.tools import _utcnow, prepare_runtime
 from app.services.capability_secrets import is_service_identity
@@ -253,7 +253,7 @@ async def run_chat_turn(
             )
         messages.extend(history)
         messages.append({"role": "user", "content": text})
-        result = await run_react_loop(
+        result = await dispatch_agent_loop(
             db,
             user,
             cap,
@@ -318,7 +318,7 @@ async def run_stateless_agent(
             {"role": "system", "content": _system_content(prepared)},
             {"role": "user", "content": task_text},
         ]
-        result = await run_react_loop(
+        result = await dispatch_agent_loop(
             db,
             user,
             cap,
@@ -431,7 +431,7 @@ async def resume_run(
             task_text=run.input_text or "",
             shared_context=shared_context,
         )
-        result = await run_react_loop(
+        result = await dispatch_agent_loop(
             db,
             owner,
             cap,

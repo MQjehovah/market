@@ -16,6 +16,8 @@ class LoopConfig:
     strategy: str = "react"
     max_iterations: int | None = None
     plan_mode: bool = False
+    max_execute_rounds_before_eval: int = 3
+    max_team_loops: int = 2
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,10 @@ def _parse_loop(raw: Any) -> LoopConfig:
         strategy=strategy,
         max_iterations=_positive_int(data.get("max_iterations"), None),
         plan_mode=_bool(data.get("plan_mode"), False),
+        max_execute_rounds_before_eval=(
+            _positive_int(data.get("max_execute_rounds_before_eval"), 3) or 3
+        ),
+        max_team_loops=_non_negative_int(data.get("max_team_loops"), 2),
     )
 
 
