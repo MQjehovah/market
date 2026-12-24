@@ -1,11 +1,10 @@
-"""LLM 能力类型、元数据校验、Gateway 统一调用、凭据选择与 usage 透传。"""
+"""底层 LLM 模块（与 agent loop 同层）：管理 API、Gateway 元数据校验、凭据与 usage 透传。"""
 
 from __future__ import annotations
 
 import io
 import json
 import zipfile
-from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -13,10 +12,10 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.database import SessionLocal
-from app.models import AgentRun, Capability, User
+from app.models import AgentRun, LLMModule, User
 from app.services import agent_runner, workflows as wfmod
 from app.services.agent_runtime import llm as llm_mod
-from app.services.agent_runtime.llm import LLMCapabilityExecutor
+from app.services.agent_runtime.llm import LLMModuleExecutor
 from test_workflow import _publish_capability
 
 
@@ -28,104 +27,134 @@ def _zip(files: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def _llm_zip(name: str, model: str = "deepseek-flash", **extra) -> bytes:
-    meta = {
-        "name": name,
-        "description": "测试 LLM 能力",
-        "version": "1.0.0",
-        "model": model,
-        "provider": "gateway",
-        "context_window": 64000,
-        "supports_tools": True,
-        "supports_streaming": True,
-        "tags": ["llm"],
-        **extra,
-    }
-    return _zip({"llm.json": json.dumps(meta, ensure_ascii=False).encode("utf-8")})
-
-
 @pytest.mark.asyncio
-async def test_llm_package_template_validate_upload_publish(
-    client, publisher_headers, admin_headers, monkeypatch
+async def test_llm_modules_admin_api_and_runtime_list(
+    client, admin_headers, user_headers, monkeypatch
 ):
     async def _ok(model: str):
         return None
 
     monkeypatch.setattr(llm_mod, "validate_gateway_model", _ok)
-    r = await client.get("/api/meta/package-templates/llm?name=my-llm")
+    assert (await client.get("/api/admin/llm-modules", headers=user_headers)).status_code == 403
+
+    payload = {
+        "name": "deepseek-default",
+        "display_name": "DeepSeek 默认模块",
+        "description": "底层对话模型",
+        "model": "deepseek-flash",
+        "provider": "gateway",
+        "context_window": 64000,
+        "supports_tools": True,
+        "supports_streaming": True,
+        "tags": ["chat"],
+    }
+    r = await client.post("/api/admin/llm-modules", headers=admin_headers, json=payload)
+    assert r.status_code == 201, r.text
+    module = r.json()
+    assert module["name"] == "deepseek-default"
+    assert module["model"] == "deepseek-flash"
+    assert module["context_window"] == 64000
+    assert module["enabled"] is True
+    # 重名 409
+    r = await client.post("/api/admin/llm-modules", headers=admin_headers, json=payload)
+    assert r.status_code == 409, r.text
+
+    # 更新
+    r = await client.patch(
+        f"/api/admin/llm-modules/{module['id']}",
+        headers=admin_headers,
+        json={"model": "deepseek-pro", "context_window": 128000},
+    )
     assert r.status_code == 200, r.text
-    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
-        assert "llm.json" in zf.namelist()
-        meta = json.loads(zf.read("llm.json").decode("utf-8"))
-        assert meta["model"] and meta["name"] == "my-llm"
+    assert r.json()["model"] == "deepseek-pro"
+    assert r.json()["context_window"] == 128000
 
-    # 缺少 model 的包应 422
-    bad_zip = _llm_zip("llm-bad", model="")
+    # 登录用户可读取启用模块（供 Agent 创建向导/编辑页绑定）
+    r = await client.get("/api/runtime/llm-modules", headers=user_headers)
+    assert r.status_code == 200, r.text
+    assert [m["name"] for m in r.json()] == ["deepseek-default"]
+
+    # 停用后运行时列表不再返回
+    r = await client.delete(f"/api/admin/llm-modules/{module['id']}", headers=admin_headers)
+    assert r.status_code == 200, r.text
+    r = await client.get("/api/runtime/llm-modules", headers=user_headers)
+    assert r.status_code == 200 and r.json() == []
+
+    # Gateway 校验模型不存在 → 422
+    async def _reject(model: str):
+        raise HTTPException(422, f"模型 {model} 不在 Gateway 模型目录中")
+
+    monkeypatch.setattr(llm_mod, "validate_gateway_model", _reject)
     r = await client.post(
-        "/api/publish/capabilities",
-        headers=publisher_headers,
-        json={
-            "name": "llm-bad",
-            "description": "bad",
-            "type": "llm",
-            "version": "1.0.0",
-            "category": "模型",
-            "tags": [],
-            "visibility": "internal",
-        },
-    )
-    assert r.status_code == 201, r.text
-    bad_id = r.json()["id"]
-    r = await client.post(
-        f"/api/publish/capabilities/{bad_id}/artifact",
-        headers=publisher_headers,
-        files={"file": ("bad.zip", bad_zip, "application/zip")},
+        "/api/admin/llm-modules",
+        headers=admin_headers,
+        json={**payload, "name": "bad-model", "model": "not-in-catalog"},
     )
     assert r.status_code == 422, r.text
 
-    # 声明 base_url 的包（绕过 Gateway）应 422
-    direct_zip = _llm_zip("llm-direct", base_url="https://vendor.example/v1")
-    r = await client.post(
-        "/api/publish/capabilities",
+
+@pytest.mark.asyncio
+async def test_agent_edit_preserves_and_updates_runtime(
+    client, publisher_headers, admin_headers
+):
+    name = "llm-edit-agent"
+    pkg = _zip(
+        {
+            "plugin.json": json.dumps(
+                {
+                    "name": name,
+                    "description": "edit runtime",
+                    "version": "1.0.0",
+                    "runtime": {
+                        "loop": {"strategy": "react", "max_iterations": 5},
+                        "model": {"module": "", "temperature": 0.2},
+                        "memory": {"enabled": True},
+                    },
+                },
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            f"agents/{name}.md": (
+                f"---\nname: {name}\ndescription: edit runtime\n---\n你是测试助手。"
+            ).encode("utf-8"),
+        }
+    )
+    await _publish_capability(
+        client, publisher_headers, admin_headers, name, "agent", pkg
+    )
+    r = await client.get(f"/api/agents/{name}/edit", headers=publisher_headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["runtime"]["model"]["temperature"] == 0.2
+    assert body["runtime"]["memory"]["enabled"] is True
+
+    r = await client.put(
+        f"/api/agents/{name}/edit",
         headers=publisher_headers,
         json={
-            "name": "llm-direct",
-            "description": "direct",
-            "type": "llm",
-            "version": "1.0.0",
-            "category": "模型",
-            "tags": [],
-            "visibility": "internal",
+            "prompt": "新的提示词",
+            "dependencies": [],
+            "runtime": {
+                "loop": {"strategy": "reflective", "max_iterations": 8},
+                "model": {"module": "deepseek-default", "temperature": 0.4},
+                "memory": {"enabled": True, "injection_limit": 12},
+            },
         },
     )
-    assert r.status_code == 201, r.text
-    direct_id = r.json()["id"]
-    r = await client.post(
-        f"/api/publish/capabilities/{direct_id}/artifact",
-        headers=publisher_headers,
-        files={"file": ("direct.zip", direct_zip, "application/zip")},
-    )
-    assert r.status_code == 422, r.text
+    assert r.status_code == 200, r.text
+    runtime = r.json()["runtime"]
+    assert runtime["loop"]["strategy"] == "reflective"
+    assert runtime["model"]["module"] == "deepseek-default"
+    assert runtime["model"]["temperature"] == 0.4
+    assert runtime["memory"]["injection_limit"] == 12
 
-    # 正常 llm 包上传发布并保存元数据
-    cap_id = await _publish_capability(
-        client,
-        publisher_headers,
-        admin_headers,
-        "llm-deepseek",
-        "llm",
-        _llm_zip("llm-deepseek", model="deepseek-flash"),
+    # 不传 runtime 时保留已保存配置
+    r = await client.put(
+        f"/api/agents/{name}/edit",
+        headers=publisher_headers,
+        json={"prompt": "再改一次提示词", "dependencies": []},
     )
-    async with SessionLocal() as db:
-        cap = await db.get(Capability, cap_id)
-        assert cap is not None
-        assert cap.type == "llm"
-        assert cap.input_schema["model"] == "deepseek-flash", cap.input_schema
-        assert cap.input_schema["context_window"] == 64000
-        assert cap.executor == "llm"
-        meta = llm_mod.load_llm_metadata(cap)
-        assert meta["model"] == "deepseek-flash"
-        assert meta["supports_tools"] is True
+    assert r.status_code == 200, r.text
+    assert r.json()["runtime"]["model"]["module"] == "deepseek-default"
 
 
 @pytest.mark.asyncio
@@ -164,86 +193,19 @@ async def test_gateway_model_catalog_validation(monkeypatch):
     assert excinfo.value.status_code == 422
 
 
-@pytest.mark.asyncio
-async def test_agent_edit_preserves_and_updates_runtime(
-    client, publisher_headers, admin_headers
-):
-    name = "llm-edit-agent"
-    pkg = _zip(
-        {
-            "plugin.json": json.dumps(
-                {
-                    "name": name,
-                    "description": "edit runtime",
-                    "version": "1.0.0",
-                    "runtime": {
-                        "loop": {"strategy": "react", "max_iterations": 5},
-                        "model": {"capability": "", "temperature": 0.2},
-                        "memory": {"enabled": True},
-                    },
-                },
-                ensure_ascii=False,
-            ).encode("utf-8"),
-            f"agents/{name}.md": (
-                f"---\nname: {name}\ndescription: edit runtime\n---\n你是测试助手。"
-            ).encode("utf-8"),
-        }
-    )
-    await _publish_capability(
-        client, publisher_headers, admin_headers, name, "agent", pkg
-    )
-    r = await client.get(f"/api/agents/{name}/edit", headers=publisher_headers)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["runtime"]["model"]["temperature"] == 0.2
-    assert body["runtime"]["memory"]["enabled"] is True
-
-    r = await client.put(
-        f"/api/agents/{name}/edit",
-        headers=publisher_headers,
-        json={
-            "prompt": "新的提示词",
-            "dependencies": [],
-            "runtime": {
-                "loop": {"strategy": "reflective", "max_iterations": 8},
-                "model": {"capability": "llm-deepseek", "temperature": 0.4},
-                "memory": {"enabled": True, "injection_limit": 12},
-            },
-        },
-    )
-    assert r.status_code == 200, r.text
-    runtime = r.json()["runtime"]
-    assert runtime["loop"]["strategy"] == "reflective"
-    assert runtime["model"]["capability"] == "llm-deepseek"
-    assert runtime["model"]["temperature"] == 0.4
-    assert runtime["memory"]["injection_limit"] == 12
-
-    # 不传 runtime 时保留已保存配置
-    r = await client.put(
-        f"/api/agents/{name}/edit",
-        headers=publisher_headers,
-        json={"prompt": "再改一次提示词", "dependencies": []},
-    )
-    assert r.status_code == 200, r.text
-    assert r.json()["runtime"]["model"]["capability"] == "llm-deepseek"
-
-
-def _llm_cap(model: str = "gateway-model-1") -> SimpleNamespace:
-    return SimpleNamespace(
-        id="llm-cap-1",
+def _llm_module(model: str = "gateway-model-1") -> LLMModule:
+    return LLMModule(
+        id="mod-1",
         name="llm-test",
-        version="1.0.0",
-        type="llm",
+        display_name="测试模块",
         description="test",
-        status="published",
-        input_schema={
-            "kind": "llm",
-            "model": model,
-            "provider": "gateway",
-            "context_window": 32000,
-            "supports_tools": True,
-            "supports_streaming": True,
-        },
+        model=model,
+        provider="gateway",
+        context_window=32000,
+        supports_tools=True,
+        supports_streaming=True,
+        enabled=True,
+        tags=[],
     )
 
 
@@ -253,7 +215,7 @@ async def test_llm_executor_personal_and_service_credentials(monkeypatch):
     monkeypatch.setattr(settings, "llm_base_url", "http://platform/v1")
     monkeypatch.setattr(settings, "llm_api_key", "sk-platform")
     monkeypatch.setattr(settings, "llm_model", "platform-model")
-    user = SimpleNamespace(id="u1", username="user", role="user")
+    user = type("U", (), {"id": "u1", "username": "user", "role": "user"})()
 
     calls: dict = {}
 
@@ -268,22 +230,20 @@ async def test_llm_executor_personal_and_service_credentials(monkeypatch):
         lambda u: ("http://gw/v1", "sk-personal", "default-model"),
     )
     monkeypatch.setattr(llm_mod, "is_service_identity", lambda u: False)
-    executor = LLMCapabilityExecutor(
-        None, user, capability=_llm_cap(), temperature=0.3
-    )
+    executor = LLMModuleExecutor(None, user, module=_llm_module(), temperature=0.3)
     message = await executor.chat([{"role": "user", "content": "hi"}])
     assert message["content"] == "ok"
     assert calls["endpoint"] == ("http://gw/v1", "sk-personal", "gateway-model-1")
     assert calls["options"]["temperature"] == 0.3
     meta = executor.consume_meta()
     assert meta["usage"] == "not_provided"
-    assert meta["model_capability"] == "llm-test"
+    assert meta["llm_module"] == "llm-test"
     assert meta["exit_model"] == "gateway-model-1"
 
-    # 个人用户缺少个人 key：绑定 LLM 能力时必须失败，不得回退平台 key
+    # 个人用户缺少个人 key：绑定 LLM 模块时必须失败，不得回退平台 key
     calls.clear()
     monkeypatch.setattr("app.services.router_key.personal_gateway_credentials", lambda u: None)
-    executor2 = LLMCapabilityExecutor(None, user, capability=_llm_cap())
+    executor2 = LLMModuleExecutor(None, user, module=_llm_module())
     with pytest.raises(HTTPException) as excinfo:
         await executor2.chat([{"role": "user", "content": "hi"}])
     assert excinfo.value.status_code == 503
@@ -292,7 +252,7 @@ async def test_llm_executor_personal_and_service_credentials(monkeypatch):
 
     # 服务身份使用平台 key
     monkeypatch.setattr(llm_mod, "is_service_identity", lambda u: True)
-    executor3 = LLMCapabilityExecutor(None, user, capability=_llm_cap())
+    executor3 = LLMModuleExecutor(None, user, module=_llm_module())
     await executor3.chat([{"role": "user", "content": "hi"}])
     assert calls["endpoint"] == (
         "http://platform/v1",
@@ -335,11 +295,11 @@ async def test_gateway_usage_and_request_id_passthrough(monkeypatch):
             return Resp()
 
     monkeypatch.setattr(agent_runner.httpx, "AsyncClient", Client)
-    user = SimpleNamespace(id="u1", username="user", role="user")
-    executor = LLMCapabilityExecutor(
+    user = type("U", (), {"id": "u1", "username": "user", "role": "user"})()
+    executor = LLMModuleExecutor(
         None,
         user,
-        capability=_llm_cap(),
+        module=_llm_module(),
         credentials=("http://gw/v1", "sk-test", "ignored"),
         temperature=0.5,
     )
@@ -401,10 +361,10 @@ async def test_llm_executor_stream_usage(monkeypatch):
     async def on_event(ev):
         events.append(ev)
 
-    executor = LLMCapabilityExecutor(
+    executor = LLMModuleExecutor(
         None,
-        SimpleNamespace(id="u1"),
-        capability=_llm_cap(),
+        type("U", (), {"id": "u1"})(),
+        module=_llm_module(),
         credentials=("http://gw/v1", "sk", "m"),
     )
     message = await executor.chat(
@@ -420,39 +380,43 @@ async def test_llm_executor_stream_usage(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_agent_run_records_gateway_references_and_rejects_unjoined_llm(
+async def test_agent_run_records_gateway_references_with_llm_module(
     client, publisher_headers, admin_headers, user_headers, monkeypatch
 ):
-    # 发布 llm 能力（绕过 Gateway 目录校验）
+    # 管理员登记底层 LLM 模块（不是市场能力，用户无需加入）
     async def _ok(model: str):
         return None
 
     monkeypatch.setattr(llm_mod, "validate_gateway_model", _ok)
-    llm_id = await _publish_capability(
-        client,
-        publisher_headers,
-        admin_headers,
-        "llm-bound",
-        "llm",
-        _llm_zip("llm-bound", model="gateway-model-1"),
+    r = await client.post(
+        "/api/admin/llm-modules",
+        headers=admin_headers,
+        json={
+            "name": "llm-bound",
+            "display_name": "绑定模块",
+            "model": "gateway-model-1",
+            "context_window": 32000,
+        },
     )
+    assert r.status_code == 201, r.text
+
     agent_name = "llm-bound-agent"
     agent_pkg = _zip(
         {
             "plugin.json": json.dumps(
                 {
                     "name": agent_name,
-                    "description": "绑定 LLM",
+                    "description": "绑定 LLM 模块",
                     "version": "1.0.0",
                     "runtime": {
-                        "model": {"capability": "llm-bound", "temperature": 0.1},
+                        "model": {"module": "llm-bound", "temperature": 0.1},
                         "context": {"max_tokens": 32000},
                     },
                 },
                 ensure_ascii=False,
             ).encode("utf-8"),
             f"agents/{agent_name}.md": (
-                f"---\nname: {agent_name}\ndescription: 绑定 LLM\n---\n你是测试助手。"
+                f"---\nname: {agent_name}\ndescription: 绑定 LLM 模块\n---\n你是测试助手。"
             ).encode("utf-8"),
         }
     )
@@ -484,7 +448,6 @@ async def test_agent_run_records_gateway_references_and_rejects_unjoined_llm(
         return {"choices": [{"message": {"role": "assistant", "content": "完成"}}]}
 
     monkeypatch.setattr(agent_runner, "_chat_completion", fake_chat)
-
     r = await client.post(
         f"/api/runtime/agents/{agent_name}/conversations",
         headers=user_headers,
@@ -492,20 +455,6 @@ async def test_agent_run_records_gateway_references_and_rejects_unjoined_llm(
     )
     assert r.status_code == 201, r.text
     conv_id = r.json()["id"]
-
-    # 未加入 LLM 能力时运行应 403（访问控制复用能力权限）
-    r = await client.post(
-        f"/api/runtime/conversations/{conv_id}/messages",
-        headers=user_headers,
-        json={"message": "你好"},
-    )
-    assert r.status_code == 403, r.text
-
-    # 加入 LLM 能力后可运行，runtime 记录 Gateway 引用
-    r = await client.post(
-        "/api/my/capabilities", headers=user_headers, json={"capability_id": llm_id}
-    )
-    assert r.status_code == 201, r.text
     r = await client.post(
         f"/api/runtime/conversations/{conv_id}/messages",
         headers=user_headers,
@@ -513,7 +462,7 @@ async def test_agent_run_records_gateway_references_and_rejects_unjoined_llm(
     )
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["model_capability"] == "llm-bound"
+    assert body["llm_module"] == "llm-bound"
     assert body["gateway_request_id"] == "req-run"
     assert body["gateway_usage"]["total_tokens"] == 7
     assert seen[0] == ("http://gw/v1", "sk-user", "gateway-model-1")

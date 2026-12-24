@@ -331,7 +331,7 @@ def _task_envelope(
         tool_calls=int(result.get("tool_calls", 0)),
         runtime=result.get("runtime", {}) if include_trace else {},
         steps=result.get("steps", []) if include_trace else [],
-        model_capability=str(result.get("model_capability") or ""),
+        llm_module=str(result.get("llm_module") or ""),
         gateway_request_id=str(result.get("gateway_request_id") or ""),
         gateway_usage=result.get("gateway_usage"),
     )

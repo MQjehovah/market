@@ -19,7 +19,6 @@ REQUIRED_FILES: dict[str, list[str]] = {
     # 标准优先: skill 以 SKILL.md 为准(skill.json 可选); mcp 以 server.json 为准(旧 4 文件兼容)
     "skill": ["SKILL.md"],
     "mcp": ["server.json"],
-    "llm": ["llm.json"],
     "workflow": ["workflow.json"],
     "plugin": [],
     "rule": ["rule.json", "RULE.mdc"],
@@ -35,7 +34,6 @@ OPTIONAL_FILES: dict[str, list[str]] = {
     "tool": ["security.json", "tests/", "examples/", "docs/", "implementation/__init__.py"],
     "skill": ["templates/", "assets/", "dependencies.json", "examples/", "scripts/", "references/"],
     "mcp": ["docker-compose.yml", "docs/", "implementation/"],
-    "llm": ["README.md", "examples/"],
     "workflow": ["README.md", "examples/"],
     "plugin": [
         "agents/",
@@ -224,45 +222,6 @@ def validate_skill_meta(meta: dict[str, Any], label: str = "skill.json", *, requ
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"{label} 缺少 identity.version（或顶层 version）",
         )
-    return name
-
-
-def validate_llm_meta(meta: dict[str, Any], label: str = "llm.json") -> str:
-    """校验 LLM 能力元数据：只声明 Gateway 模型元数据，不保存厂商密钥/直连地址。"""
-    name = validate_skill_meta(meta, label, require_version=True)
-    model_raw = meta.get("model")
-    if isinstance(model_raw, dict):
-        model = str(
-            model_raw.get("id") or model_raw.get("name") or model_raw.get("model") or ""
-        ).strip()
-    else:
-        model = str(model_raw or "").strip()
-    if not model:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"{label} 缺少 model 字段（Gateway 模型 ID）",
-        )
-    if "base_url" in meta or "api_key" in meta or "endpoint" in meta:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"{label} 不允许声明 base_url/api_key/endpoint，模型调用必须统一走 Gateway",
-        )
-    context_window = meta.get("context_window")
-    if context_window is not None and (
-        isinstance(context_window, bool)
-        or not isinstance(context_window, (int, float))
-        or context_window < 0
-    ):
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"{label}.context_window 必须是非负整数",
-        )
-    for field in ("supports_tools", "supports_streaming"):
-        if field in meta and not isinstance(meta.get(field), bool):
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_ENTITY,
-                f"{label}.{field} 必须是布尔值",
-            )
     return name
 
 
@@ -570,7 +529,6 @@ def validate_package(capability_type: str, content: bytes) -> dict[str, Any]:
         meta_file = {
             "agent": "plugin.json",
             "tool": "tool.json",
-            "llm": "llm.json",
             "workflow": "workflow.json",
             "rule": "rule.json",
             "command": "command.json",
@@ -615,8 +573,6 @@ def validate_package(capability_type: str, content: bytes) -> dict[str, Any]:
         _validate_skill_package(zf, files, meta, label=meta_file)
     elif capability_type == "agent":
         details["warnings"] = _validate_agent_embedded(zf, files, meta)
-    elif capability_type == "llm":
-        validate_llm_meta(meta, meta_file)
     elif capability_type in ("rule", "command"):
         validate_skill_meta(meta, meta_file, require_version=True)
     elif capability_type == "hook":
@@ -761,7 +717,7 @@ def read_package_entry(content: bytes, path: str, *, max_bytes: int = _MAX_PREVI
         return result
 
 
-_TEMPLATE_KINDS = frozenset({"skill", "mcp", "tool", "agent", "llm", "plugin", "rule", "command", "hook"})
+_TEMPLATE_KINDS = frozenset({"skill", "mcp", "tool", "agent", "plugin", "rule", "command", "hook"})
 
 
 def build_package_template(kind: str, *, name: str = "example") -> bytes:
@@ -781,26 +737,6 @@ def build_package_template(kind: str, *, name: str = "example") -> bytes:
         )
         files["SKILL.md"] = (
             f"# {safe}\n\n## 何时使用\n\n- …\n\n## 步骤\n\n1. …\n"
-        )
-    elif kind == "llm":
-        files["llm.json"] = json.dumps(
-            {
-                "name": safe,
-                "description": "示例 LLM 能力（引用 Gateway 模型目录）",
-                "version": "0.1.0",
-                "model": "deepseek-flash",
-                "provider": "gateway",
-                "context_window": 128000,
-                "supports_tools": True,
-                "supports_streaming": True,
-                "tags": ["llm", "gateway"],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        files["README.md"] = (
-            f"# {safe}\n\nLLM 能力只声明 Gateway 已有模型元数据，真实模型调用"
-            "统一经 LLMCapabilityExecutor 走 Gateway。\n"
         )
     elif kind == "mcp":
         files["mcp.json"] = json.dumps(

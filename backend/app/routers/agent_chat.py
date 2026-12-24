@@ -11,7 +11,14 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
 from app.auth import CurrentUser, DbSession
-from app.models import AgentReflection, Capability, ToolApproval, ToolInvocation, User
+from app.models import (
+    AgentReflection,
+    AgentRun,
+    Capability,
+    ToolApproval,
+    ToolInvocation,
+    User,
+)
 from app.permissions import require_permission, require_runtime_access
 from app.schemas import (
     AgentChatOut,
@@ -269,6 +276,35 @@ async def decide_approval(
         credentials_for_user=router_key.personal_gateway_credentials,
     )
     return ToolApprovalDecisionOut.model_validate(result)
+
+
+@router.get("/api/runtime/conversations/{conversation_id}/context")
+async def get_conversation_context(
+    conversation_id: str,
+    db: DbSession,
+    user: CurrentUser,
+):
+    conversation = await chat_service.get_conversation(db, user, conversation_id)
+    run = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.conversation_id == conversation.id)
+        .order_by(AgentRun.created_at.desc())
+        .limit(1)
+    )
+    state = dict(run.state or {}) if run is not None else {}
+    return {
+        "conversation_id": conversation.id,
+        "agent_name": conversation.agent_name,
+        "run_id": run.id if run is not None else "",
+        "run_status": run.status if run is not None else "",
+        "context_stats": state.get("context_stats") or {},
+        "loop_phase": state.get("loop_phase") or "",
+        "plan_text": state.get("plan_text") or "",
+        "llm_module": state.get("llm_module") or state.get("model_capability") or "",
+        "gateway_request_id": state.get("gateway_request_id") or "",
+        "gateway_usage": state.get("gateway_usage"),
+        "team_state": state.get("team_state") or {},
+    }
 
 
 @router.get("/api/runtime/agents/{name}/memories")

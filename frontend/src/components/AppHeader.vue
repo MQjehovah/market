@@ -165,6 +165,13 @@ onUnmounted(() => {
             零号员工
           </router-link>
           <router-link
+            to="/agents/new"
+            class="nav-item"
+            :class="{ active: route.path === '/agents/new' }"
+          >
+            创建 Agent
+          </router-link>
+          <router-link
             to="/approvals"
             class="nav-item"
             :class="{ active: route.path === '/approvals' }"
@@ -198,6 +205,13 @@ onUnmounted(() => {
           :class="{ active: adminSection === 'gateway' }"
         >
           MCP 网关
+        </router-link>
+        <router-link
+          to="/admin/llm"
+          class="nav-item"
+          :class="{ active: adminSection === 'llm' }"
+        >
+          LLM 模块
         </router-link>
         <router-link
           to="/admin/tokens"

@@ -22,6 +22,9 @@ class LoopConfig:
 
 @dataclass(frozen=True)
 class ModelConfig:
+    # LLM 是底层 Runtime 模块（与 loop/context 同层）；module 为主字段，
+    # capability 仅为旧配置兼容别名。
+    module: str = ""
     capability: str = ""
     version: str = ""
     temperature: float | None = None
@@ -133,8 +136,10 @@ def _parse_model(raw: Any) -> ModelConfig:
         temp = float(value)
         if 0.0 <= temp <= 2.0:
             temperature = temp
+    module_name = _str(data.get("module"), "") or _str(data.get("capability"), "")
     return ModelConfig(
-        capability=_str(data.get("capability"), ""),
+        module=module_name,
+        capability=module_name,
         version=_str(data.get("version"), ""),
         temperature=temperature,
     )

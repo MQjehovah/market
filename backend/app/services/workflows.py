@@ -499,7 +499,7 @@ def _eval_condition(cond: dict[str, Any], ctx: dict[str, Any]) -> bool:
 
 
 async def _llm_chat(params: dict[str, Any], ctx: dict[str, Any]) -> str:
-    from app.services.agent_runtime.llm import LLMCapabilityExecutor
+    from app.services.agent_runtime.llm import LLMModuleExecutor
     from app.services.capability_secrets import is_service_identity
     from app.services.router_key import personal_gateway_credentials
 
@@ -539,7 +539,7 @@ async def _llm_chat(params: dict[str, Any], ctx: dict[str, Any]) -> str:
                 personal[1],
                 str(params.get("model") or personal[2]),
             )
-        executor = LLMCapabilityExecutor(
+        executor = LLMModuleExecutor(
             db, user, credentials=credentials, temperature=temperature
         )
     else:
@@ -548,7 +548,7 @@ async def _llm_chat(params: dict[str, Any], ctx: dict[str, Any]) -> str:
                 status.HTTP_502_BAD_GATEWAY,
                 "LLM 节点未配置：请设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL",
             )
-        executor = LLMCapabilityExecutor(
+        executor = LLMModuleExecutor(
             None,
             None,
             credentials=(

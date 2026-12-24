@@ -1,24 +1,44 @@
-"""LLM 能力执行器：解析 llm 能力元数据并统一通过 Gateway 调用模型。"""
+"""底层 LLM 能力模块（与 agent loop/context/memory 同层的 Runtime 基础模块）。
+
+LLM 模块不是 tool/mcp 之类的市场能力：它由管理员在治理后台登记 Gateway 模型元数据，
+Agent 在 plugin.json.runtime.model.module 中引用；所有模型调用统一经 Gateway。
+"""
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import httpx
 from fastapi import HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.models import LLMModule
 from app.services import agent_runner
 from app.services.capability_secrets import is_service_identity
-from app.services.capabilities import read_capability_files
-from app.services.marketplace import resolve_capability
-
-ADAPTER_DEFAULT_MODEL = "deepseek-flash"
 
 
-def normalize_llm_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
+def normalize_llm_metadata(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, LLMModule) or (
+        not isinstance(raw, dict) and hasattr(raw, "model") and hasattr(raw, "name")
+    ):
+        return {
+            "kind": "llm_module",
+            "name": str(getattr(raw, "name", "") or ""),
+            "display_name": str(
+                getattr(raw, "display_name", "") or getattr(raw, "name", "") or ""
+            ),
+            "version": "",
+            "description": str(getattr(raw, "description", "") or ""),
+            "model": str(getattr(raw, "model", "") or ""),
+            "provider": str(getattr(raw, "provider", "") or "gateway"),
+            "context_window": int(getattr(raw, "context_window", 0) or 0),
+            "supports_tools": bool(getattr(raw, "supports_tools", True)),
+            "supports_streaming": bool(getattr(raw, "supports_streaming", True)),
+            "enabled": bool(getattr(raw, "enabled", True)),
+            "tags": list(getattr(raw, "tags", None) or []),
+        }
     data = raw if isinstance(raw, dict) else {}
     model_raw = data.get("model")
     if isinstance(model_raw, dict):
@@ -36,8 +56,9 @@ def normalize_llm_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         context_window = 0
     return {
-        "kind": "llm",
+        "kind": "llm_module",
         "name": str(data.get("name") or "").strip(),
+        "display_name": str(data.get("display_name") or data.get("name") or "").strip(),
         "version": str(data.get("version") or "").strip(),
         "description": str(data.get("description") or "").strip(),
         "model": model,
@@ -45,64 +66,36 @@ def normalize_llm_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
         "context_window": context_window,
         "supports_tools": bool(data.get("supports_tools", True)),
         "supports_streaming": bool(data.get("supports_streaming", True)),
+        "enabled": bool(data.get("enabled", True)),
         "tags": list(data.get("tags") or []) if isinstance(data.get("tags"), list) else [],
     }
 
 
-def load_llm_metadata(cap: Any) -> dict[str, Any]:
-    """从 llm 能力行读取模型元数据；优先 input_schema，其次包内 llm.json。"""
-    if cap is None:
+def load_llm_metadata(module: Any) -> dict[str, Any]:
+    if module is None:
         return {}
-    schema = getattr(cap, "input_schema", None)
-    data: dict[str, Any] = {}
-    if isinstance(schema, dict) and (schema.get("model") or schema.get("kind") == "llm"):
-        data = dict(schema)
-    if not data.get("model"):
-        try:
-            files = read_capability_files(cap)
-        except Exception:  # noqa: BLE001
-            files = {}
-        raw = files.get("llm.json") if isinstance(files, dict) else None
-        if raw:
-            try:
-                parsed = json.loads(raw.decode("utf-8-sig"))
-                if isinstance(parsed, dict):
-                    data = {**parsed, **data}
-            except Exception:  # noqa: BLE001
-                pass
-    meta = normalize_llm_metadata(data)
-    if not meta.get("name"):
-        meta["name"] = str(getattr(cap, "name", "") or "")
-    if not meta.get("version"):
-        meta["version"] = str(getattr(cap, "version", "") or "")
-    if not meta.get("description"):
-        meta["description"] = str(getattr(cap, "description", "") or "")
-    return meta
+    return normalize_llm_metadata(module)
 
 
-async def resolve_llm_capability(
-    db: AsyncSession, user: Any, model_cfg: Any
-) -> Any:
-    """解析 Agent runtime.model 指向的 llm 能力并校验可见性与调用权限。"""
-    capability_name = str(getattr(model_cfg, "capability", "") or "").strip()
-    if not capability_name:
+async def resolve_llm_module(db: AsyncSession, model_cfg: Any) -> LLMModule | None:
+    """解析 Agent runtime.model.module 指向的底层 LLM 模块（兼容旧字段 capability）。"""
+    name = str(
+        getattr(model_cfg, "module", "")
+        or getattr(model_cfg, "capability", "")
+        or ""
+    ).strip()
+    if not name:
         return None
-    version = str(getattr(model_cfg, "version", "") or "").strip() or None
-    cap = await resolve_capability(db, user, capability_name, version)
-    if getattr(cap, "type", "") != "llm":
+    module = await db.scalar(select(LLMModule).where(LLMModule.name == name))
+    if module is None:
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"能力 {capability_name} 不是 LLM 能力（type=llm）",
+            status.HTTP_404_NOT_FOUND, f"LLM 模块 {name} 不存在"
         )
-    from app.permissions import require_runtime_access
-
-    await require_runtime_access(user, cap, db)
-    if (getattr(cap, "status", "") or "") not in ("published", "deprecated"):
+    if not module.enabled:
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"LLM 能力 {capability_name} 尚未发布，无法绑定",
+            status.HTTP_422_UNPROCESSABLE_ENTITY, f"LLM 模块 {name} 已停用"
         )
-    return cap
+    return module
 
 
 async def list_gateway_models(
@@ -150,7 +143,7 @@ async def validate_gateway_model(model: str) -> None:
     model_id = str(model or "").strip()
     if not model_id:
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, "LLM 能力缺少 model 字段"
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "LLM 模块缺少 model 字段"
         )
     models = await list_gateway_models()
     if model_id not in models:
@@ -160,38 +153,38 @@ async def validate_gateway_model(model: str) -> None:
         )
 
 
-class LLMCapabilityExecutor:
-    """运行时唯一模型调用出口：解析凭据、设置模型覆盖、收集 Gateway usage 引用。"""
+class LLMModuleExecutor:
+    """Runtime 唯一模型调用出口：解析底层 LLM 模块、凭据与 Gateway usage 引用。"""
 
     def __init__(
         self,
-        db: AsyncSession,
+        db: AsyncSession | None,
         user: Any,
         *,
-        capability: Any = None,
+        module: Any = None,
         credentials: tuple[str, str, str] | None = None,
         temperature: float | None = None,
     ) -> None:
         self.db = db
         self.user = user
-        self.capability = capability
-        self.metadata = load_llm_metadata(capability) if capability is not None else {}
+        self.module = module
+        self.metadata = load_llm_metadata(module) if module is not None else {}
         self.credentials = credentials
         self.temperature = temperature
         self.last_meta: dict[str, Any] = {}
 
     @property
-    def capability_name(self) -> str:
-        return str(getattr(self.capability, "name", "") or "")
+    def module_name(self) -> str:
+        return str(getattr(self.module, "name", "") or "")
 
     def resolve_credentials(self) -> tuple[str, str, str] | None:
-        """返回 (base, key, model)；无绑定能力且无显式凭据时返回 None 交由兼容路径。"""
+        """返回 (base, key, model)；无绑定模块且无显式凭据时返回 None 交由兼容路径。"""
         explicit = self.credentials or agent_runner._llm_ctx.get()
         model_override = str(self.metadata.get("model") or "").strip()
         if explicit:
             base, key, model = explicit
             return base, key, model_override or model
-        if self.capability is None:
+        if self.module is None:
             return None
         settings = get_settings()
         if is_service_identity(self.user):
@@ -235,7 +228,7 @@ class LLMCapabilityExecutor:
         meta = {
             "request_id": str(raw.get("request_id") or ""),
             "usage": usage_value,
-            "model_capability": self.capability_name,
+            "llm_module": self.module_name,
             "exit_model": exit_model,
         }
         self.last_meta = meta
@@ -298,36 +291,11 @@ class LLMCapabilityExecutor:
         return str(message.get("content") or "")
 
 
-async def execute_llm_capability(
-    db: AsyncSession, user: Any, cap: Any, params: dict[str, Any]
-) -> dict[str, Any]:
-    """能力调用入口：通过绑定的 llm 能力发起一次 Gateway 对话。"""
-    params = params or {}
-    messages = params.get("messages")
-    if not isinstance(messages, list) or not messages:
-        messages = []
-        system = str(params.get("system") or params.get("system_prompt") or "").strip()
-        prompt = str(params.get("prompt") or params.get("input") or params.get("text") or "").strip()
-        if system:
-            messages.append({"role": "system", "content": system})
-        if prompt:
-            messages.append({"role": "user", "content": prompt})
-    if not messages:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, "LLM 调用需要 messages 或 prompt"
-        )
-    executor = LLMCapabilityExecutor(db, user, capability=cap)
-    temperature = params.get("temperature")
-    try:
-        temperature = float(temperature) if temperature is not None else None
-    except (TypeError, ValueError):
-        temperature = None
-    message = await executor.chat(messages, tools=None, stream=False, temperature=temperature)
-    meta = executor.consume_meta()
-    return {
-        "content": str(message.get("content") or ""),
-        "request_id": meta.get("request_id", ""),
-        "usage": meta.get("usage", "not_provided"),
-        "model": meta.get("exit_model", ""),
-        "model_capability": meta.get("model_capability", ""),
-    }
+__all__ = [
+    "LLMModuleExecutor",
+    "load_llm_metadata",
+    "normalize_llm_metadata",
+    "resolve_llm_module",
+    "list_gateway_models",
+    "validate_gateway_model",
+]

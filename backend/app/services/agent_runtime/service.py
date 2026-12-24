@@ -108,8 +108,7 @@ async def _enqueue_post_run_jobs(
         (conversation.id if conversation is not None else result.get("conversation_id")) or ""
     )
     service_identity = is_service_identity(user)
-    model_capability = getattr(prepared.llm_capability, "name", "") or ""
-    model_version = getattr(prepared.llm_capability, "version", "") or ""
+    model_module = getattr(prepared.llm_module, "name", "") or ""
     queued = False
     if conversation is not None and run is not None:
         non_system = [m for m in messages if m.get("role") != "system"]
@@ -124,8 +123,7 @@ async def _enqueue_post_run_jobs(
                     "agent_name": cap.name,
                     "user_id": getattr(user, "id", ""),
                     "service_identity": service_identity,
-                    "model_capability": model_capability,
-                    "model_version": model_version,
+                    "model_module": model_module,
                 },
                 idempotency_key=f"summary:{conversation.id}:{run.id}",
             )
@@ -155,8 +153,7 @@ async def _enqueue_post_run_jobs(
                 "messages": snapshot,
                 "save_to_memory": bool(runtime.reflection.save_to_memory),
                 "service_identity": service_identity,
-                "model_capability": model_capability,
-                "model_version": model_version,
+                "model_module": model_module,
             },
             idempotency_key=f"reflection:{run_id}" if run_id else None,
         )
@@ -357,7 +354,7 @@ async def run_stateless_agent(
             "tool_calls": result.get("tool_calls", 0),
             "steps": result.get("steps") or [],
         }
-        for key in ("model_capability", "gateway_request_id", "gateway_usage"):
+        for key in ("llm_module", "gateway_request_id", "gateway_usage"):
             if key in result:
                 payload[key] = result[key]
         return payload

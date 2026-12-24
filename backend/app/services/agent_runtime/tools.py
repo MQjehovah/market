@@ -17,7 +17,7 @@ from app.models import AgentConversation, AgentRun, Capability, ToolApproval, To
 from app.services import agent_runner
 from app.services.agent_runtime.context import ContextManager
 from app.services.agent_runtime.definition import AgentDefinition, load_agent_definition
-from app.services.agent_runtime.llm import LLMCapabilityExecutor, resolve_llm_capability
+from app.services.agent_runtime.llm import LLMModuleExecutor, resolve_llm_module
 from app.services.agent_runtime.memory import MemoryService, record_failure_lesson
 from app.services.capability_secrets import (
     is_service_identity,
@@ -53,7 +53,7 @@ class PreparedRuntime:
     context_manager: ContextManager
     memory_items: list[Any] = field(default_factory=list)
     shared_context: bool = False
-    llm_capability: Any = None
+    llm_module: Any = None
     llm_metadata: dict[str, Any] = field(default_factory=dict)
     llm_executor: Any = None
 
@@ -108,16 +108,16 @@ async def prepare_runtime(
 ) -> PreparedRuntime:
     """解析人设/依赖、连接 MCP、生成 system prompt 与工具定义。"""
     definition = load_agent_definition(cap)
-    llm_capability = await resolve_llm_capability(db, user, definition.runtime.model)
+    llm_module = await resolve_llm_module(db, definition.runtime.model)
     llm_metadata = (
-        LLMCapabilityExecutor(db, user, capability=llm_capability).metadata
-        if llm_capability is not None
+        LLMModuleExecutor(db, user, module=llm_module).metadata
+        if llm_module is not None
         else {}
     )
-    llm_executor = LLMCapabilityExecutor(
+    llm_executor = LLMModuleExecutor(
         db,
         user,
-        capability=llm_capability,
+        module=llm_module,
         temperature=definition.runtime.model.temperature,
     )
     from app.services.coding_tools import coding_tool_def, is_coding_tool
@@ -275,7 +275,7 @@ async def prepare_runtime(
             context_manager=ContextManager(context_config, summary_fn=summary_fn),
             memory_items=memory_items,
             shared_context=shared_context,
-            llm_capability=llm_capability,
+            llm_module=llm_module,
             llm_metadata=llm_metadata,
             llm_executor=llm_executor,
         )

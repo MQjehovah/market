@@ -174,20 +174,20 @@ async def _message_content(response: Any) -> str:
 async def _background_executor(db: AsyncSession, payload: dict[str, Any]) -> Any:
     """按运行身份解析后台任务凭据：个人用户只用个人 key，系统任务用平台 key。"""
     from app.services.agent_runtime.definition import ModelConfig
-    from app.services.agent_runtime.llm import LLMCapabilityExecutor, resolve_llm_capability
+    from app.services.agent_runtime.llm import LLMModuleExecutor, resolve_llm_module
 
     service_identity = bool(payload.get("service_identity"))
     user_id = str(payload.get("user_id") or "")
     user = await db.get(User, user_id) if user_id else None
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "后台任务所属用户不存在")
-    model_cfg = ModelConfig(
-        capability=str(payload.get("model_capability") or ""),
-        version=str(payload.get("model_version") or ""),
+    module_name = str(
+        payload.get("model_module") or payload.get("model_capability") or ""
     )
-    capability = None
-    if model_cfg.capability:
-        capability = await resolve_llm_capability(db, user, model_cfg)
+    model_cfg = ModelConfig(module=module_name, capability=module_name)
+    module = None
+    if model_cfg.module:
+        module = await resolve_llm_module(db, model_cfg)
     if service_identity:
         settings = get_settings()
         if not (
@@ -197,10 +197,10 @@ async def _background_executor(db: AsyncSession, payload: dict[str, Any]) -> Any
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 "后台任务未配置平台模型网关",
             )
-        return LLMCapabilityExecutor(
+        return LLMModuleExecutor(
             db,
             user,
-            capability=capability,
+            module=module,
             credentials=(settings.llm_base_url, settings.llm_api_key, settings.llm_model),
         )
     from app.services.router_key import personal_gateway_credentials
@@ -209,11 +209,9 @@ async def _background_executor(db: AsyncSession, payload: dict[str, Any]) -> Any
     if not credentials:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "缺少个人 Gateway 密钥，请先完成企业登录或个人网关密钥配置",
+            "缺少个人 Gateway 密钥，请先完成企业登录或配置个人网关密钥",
         )
-    return LLMCapabilityExecutor(
-        db, user, capability=capability, credentials=credentials
-    )
+    return LLMModuleExecutor(db, user, module=module, credentials=credentials)
 
 
 class ReflectionService:

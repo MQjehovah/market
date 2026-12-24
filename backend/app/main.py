@@ -17,6 +17,7 @@ from app.routers import (
     admin,
     agent_chat,
     agent_edit,
+    agent_wizard,
     assemble,
     auth,
     authoring,
@@ -36,6 +37,7 @@ from app.routers import (
     workflows,
     triggers,
     mcp_gateway,
+    llm_modules,
 )
 from app.models import MCPGatewayServer
 from app.seed import seed_if_empty
@@ -154,6 +156,9 @@ app.include_router(agent_chat.router)
 app.include_router(agent_chat.admin_policy_router)
 app.include_router(agent_chat.admin_audit_router)
 app.include_router(agent_edit.router)
+app.include_router(agent_wizard.router)
+app.include_router(llm_modules.admin_router)
+app.include_router(llm_modules.runtime_router)
 app.include_router(skill_edit.router)
 app.include_router(tool_edit.router)
 app.include_router(mcp_edit.router)

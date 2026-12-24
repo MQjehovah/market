@@ -2492,6 +2492,10 @@ onMounted(() => {
               <div v-if="(cap.artifacts || []).length && canViewPackage" class="guide-block">
                 <button class="btn btn-sm" type="button" @click="setContentTab('files')">预览包内文件</button>
               </div>
+              <div v-if="isAgent && authState.token" class="guide-block" style="display: flex; gap: 8px; flex-wrap: wrap">
+                <router-link class="btn btn-sm" :to="`/agents/${cap.name}/chat`">打开会话调试</router-link>
+                <router-link v-if="isOwner || isAdmin" class="btn btn-sm" :to="`/agents/${cap.name}/edit`">编辑 Agent 配置</router-link>
+              </div>
               <div v-if="(isOwner || isAdmin) && (PACKAGE_HINTS[cap.type] || isAgent || isWorkflow)" class="guide-block">
                 <h3 class="guide-title">给作者</h3>
                 <ul v-if="PACKAGE_HINTS[cap.type]" class="guide-list">

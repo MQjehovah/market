@@ -29,13 +29,4 @@ async def _dws_cli(db: AsyncSession, user: User, cap: Capability, params: dict[s
     return await execute_dws(db, user, cap, params)
 
 
-async def _llm_capability(
-    db: AsyncSession, user: User, cap: Capability, params: dict[str, Any]
-) -> dict[str, Any]:
-    from app.services.agent_runtime.llm import execute_llm_capability
-
-    return await execute_llm_capability(db, user, cap, params)
-
-
 register_executor("dws_cli", _dws_cli)
-register_executor("llm", _llm_capability)

@@ -911,6 +911,29 @@ class AgentConversationSummary(Base):
     )
 
 
+class LLMModule(Base):
+    """底层 LLM 能力模块（与 agent loop/context 同层）：引用 Gateway 模型目录，供 Agent runtime.model.module 绑定。"""
+
+    __tablename__ = "llm_modules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(255), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[str] = mapped_column(String(255), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), default="gateway")
+    context_window: Mapped[int] = mapped_column(Integer, default=0)
+    supports_tools: Mapped[bool] = mapped_column(Boolean, default=True)
+    supports_streaming: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class AgentBackgroundJob(Base):
     """持久化后台任务队列：摘要/反思/记忆抽取，支持重启恢复与幂等领取。"""
 

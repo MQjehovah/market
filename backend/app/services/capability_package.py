@@ -74,31 +74,6 @@ async def apply_package(
             globs = meta.get("globs") or ""
             schema["globs"] = globs if isinstance(globs, str) else ",".join(globs or [])
         cap.input_schema = schema
-    if cap.type == "llm" and details.get("meta"):
-        meta = details["meta"]
-        model_raw = meta.get("model")
-        if isinstance(model_raw, dict):
-            model_id = str(
-                model_raw.get("id") or model_raw.get("name") or model_raw.get("model") or ""
-            ).strip()
-        else:
-            model_id = str(model_raw or "").strip()
-        from app.services.agent_runtime.llm import validate_gateway_model
-
-        await validate_gateway_model(model_id)
-        cap.input_schema = {
-            "kind": "llm",
-            "name": meta.get("name") or cap.name,
-            "version": meta.get("version") or cap.version,
-            "description": meta.get("description") or "",
-            "model": model_id,
-            "provider": str(meta.get("provider") or "gateway").strip() or "gateway",
-            "context_window": int(meta.get("context_window") or 0),
-            "supports_tools": bool(meta.get("supports_tools", True)),
-            "supports_streaming": bool(meta.get("supports_streaming", True)),
-            "tags": list(meta.get("tags") or []) if isinstance(meta.get("tags"), list) else [],
-        }
-        cap.executor = "llm"
     if cap.type == "mcp":
         meta = details.get("meta") or {}
         conn = details.get("connection") or {}

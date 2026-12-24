@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AgentConversation, AgentMessage, AgentRun, Capability, ToolApproval
 from app.services import agent_runner
-from app.services.agent_runtime.llm import LLMCapabilityExecutor
+from app.services.agent_runtime.llm import LLMModuleExecutor
 from app.services.agent_runtime.team import TeamOrchestrator, parse_team_definition
 from app.services.agent_runtime.tools import (
     PreparedRuntime,
@@ -36,8 +36,9 @@ def _utcnow():
 def _merge_gateway_meta(aggregate: dict[str, Any], meta: dict[str, Any]) -> None:
     if not isinstance(meta, dict) or not meta:
         return
-    if meta.get("model_capability"):
-        aggregate["model_capability"] = meta["model_capability"]
+    module_name = meta.get("llm_module") or meta.get("model_capability")
+    if module_name:
+        aggregate["llm_module"] = module_name
     if meta.get("request_id"):
         aggregate["gateway_request_id"] = meta["request_id"]
     usage = meta.get("usage")
@@ -70,7 +71,7 @@ def _gateway_result_fields(gateway_meta: dict[str, Any] | None) -> dict[str, Any
     if not meta:
         return {}
     fields = {
-        "model_capability": str(meta.get("model_capability") or ""),
+        "llm_module": str(meta.get("llm_module") or ""),
         "gateway_request_id": str(meta.get("gateway_request_id") or ""),
         "gateway_usage": meta.get("gateway_usage", "not_provided"),
     }
@@ -137,6 +138,7 @@ async def _finish_with_output(
             },
             duration_ms=duration_ms,
             conversation_id=conversation.id,
+            allow_draft=True,
         )
         await db.commit()
         result = {
@@ -161,6 +163,7 @@ async def _finish_with_output(
         payload,
         duration_ms=duration_ms,
         conversation_id=conversation_id,
+        allow_draft=True,
     )
     await db.commit()
     result = {
@@ -209,10 +212,10 @@ async def run_react_loop(
     gateway_meta = dict(gateway_meta or {})
     executor = getattr(prepared, "llm_executor", None)
     if executor is None:
-        executor = LLMCapabilityExecutor(
+        executor = LLMModuleExecutor(
             db,
             user,
-            capability=getattr(prepared, "llm_capability", None),
+            module=getattr(prepared, "llm_module", None),
             temperature=getattr(prepared.definition.runtime.model, "temperature", None),
         )
     try:
@@ -404,10 +407,10 @@ def _make_executor(db: AsyncSession, user: Any, prepared: PreparedRuntime) -> An
     executor = getattr(prepared, "llm_executor", None)
     if executor is not None:
         return executor
-    return LLMCapabilityExecutor(
+    return LLMModuleExecutor(
         db,
         user,
-        capability=getattr(prepared, "llm_capability", None),
+        module=getattr(prepared, "llm_module", None),
         temperature=getattr(prepared.definition.runtime.model, "temperature", None),
     )
 

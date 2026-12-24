@@ -353,6 +353,12 @@ Market 增加能力类型 `llm`（复用 `capabilities` 表的 `type` 字段，�
 - 编程 Agent：文件/编辑/Git/诊断工具、路径越界拒绝、隔离执行超时、团队审核回退；
 - 前端 `npm run build` 通过；生产部署后冒烟：零号员工会话、编程 Agent 会话、记忆/上下文查询、审批链路。
 
+## 15.1 实施补充决策（2026-12-24）
+
+- **LLM 模块定位修正**：LLM 是底层 Runtime 能力模块，与 `loop`/`context`/`memory`/`reflection` 同层，不是 `tool`/`mcp` 这类市场能力，也不进入能力货架、能力包类型或普通「发布能力」弹窗。
+- 管理员在治理后台「LLM 模块」（`/admin/llm`）维护 `llm_modules` 表（名称、Gateway 模型 ID、provider、上下文窗口、工具/流式支持等），保存时向 Gateway `/models` 校验模型存在；Agent 在 `plugin.json.runtime.model.module` 中引用（兼容旧字段 `capability`）。
+- 运行时仍只通过 `LLMModuleExecutor` 走 Gateway，透传并记录 `llm_module`、`gateway_request_id`、`gateway_usage`；LLM 模块不需用户加入「我的能力」。
+
 ## 16. 已确认决策与默认取舍
 
 ### 已确认（需求方）

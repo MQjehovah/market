@@ -54,11 +54,15 @@ async def record_usage(
     conversation_id: str = "",
     source: str = "platform",
     bump_count: bool = True,
+    allow_draft: bool = False,
 ) -> None:
-    if cap.status not in ("published", "deprecated", "reviewing"):
+    draft_trial = (
+        allow_draft and cap.status == "draft" and getattr(cap, "author_id", None) == user.id
+    )
+    if cap.status not in ("published", "deprecated", "reviewing") and not draft_trial:
         raise HTTPException(status.HTTP_409_CONFLICT, f"能力 {cap.name} 当前状态不可使用")
     # 原子递增，避免并发读改写；终态补记（phase=end）可关 bump 防双计
-    if bump_count:
+    if bump_count and not draft_trial:
         await db.execute(
             update(Capability)
             .where(Capability.id == cap.id)
