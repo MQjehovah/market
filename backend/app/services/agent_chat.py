@@ -124,8 +124,14 @@ async def delete_conversation(
     await db.execute(
         delete(ToolInvocation).where(ToolInvocation.conversation_id == conversation.id)
     )
+    agent_name = conversation.agent_name
+    conversation_id_value = conversation.id
     await db.delete(conversation)
     await db.flush()
+    if agent_name == "coding":
+        from app.services.coding_tools import delete_workspace_for_conversation
+
+        await delete_workspace_for_conversation(user.id, conversation_id_value)
 
 
 async def list_messages(

@@ -640,7 +640,6 @@ async def remove_capability_collaborator(
     _require_manage(cap, user)
     removed = await remove_collaborator(db, cap.name, user_id)
     if removed:
-        target = await db.get(User, user_id)
         await notify(
             db,
             user_id,

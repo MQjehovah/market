@@ -839,3 +839,120 @@ class ToolInvocation(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+
+
+class AgentMemoryItem(Base):
+    """长期记忆条目：默认按 Agent + 用户隔离，scope=global 为同 Agent 公共知识。"""
+
+    __tablename__ = "agent_memory_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    agent_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    owner_user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    scope: Mapped[str] = mapped_column(String(16), default="user", index=True)
+    category: Mapped[str] = mapped_column(String(32), default="knowledge", index=True)
+    content: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(128), default="manual")
+    importance: Mapped[float] = mapped_column(Float, default=1.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AgentMemoryProposal(Base):
+    """待审批的全局记忆提案（第一版只建表与简单查询，不启用定时提炼）。"""
+
+    __tablename__ = "agent_memory_proposals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    agent_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    owner_user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    source_memory_id: Mapped[str] = mapped_column(String(36), default="")
+    category: Mapped[str] = mapped_column(String(32), default="knowledge")
+    content: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    decided_by: Mapped[str] = mapped_column(String(36), default="")
+
+
+class AgentReflection(Base):
+    """任务结束后的反思结果。"""
+
+    __tablename__ = "agent_reflections"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    run_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    conversation_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    agent_name: Mapped[str] = mapped_column(String(255), default="", index=True)
+    user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    lessons: Mapped[list] = mapped_column(JSON, default=list)
+    score: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+
+
+class AgentConversationSummary(Base):
+    """会话滚动摘要（随会话持久化，跨轮注入）。"""
+
+    __tablename__ = "agent_conversation_summaries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_conversations.id"), unique=True, index=True
+    )
+    summary: Mapped[str] = mapped_column(Text, default="")
+    message_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class LLMModule(Base):
+    """底层 LLM 能力模块（与 agent loop/context 同层）：引用 Gateway 模型目录，供 Agent runtime.model.module 绑定。"""
+
+    __tablename__ = "llm_modules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(255), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[str] = mapped_column(String(255), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), default="gateway")
+    context_window: Mapped[int] = mapped_column(Integer, default=0)
+    supports_tools: Mapped[bool] = mapped_column(Boolean, default=True)
+    supports_streaming: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentBackgroundJob(Base):
+    """持久化后台任务队列：摘要/反思/记忆抽取，支持重启恢复与幂等领取。"""
+
+    __tablename__ = "agent_background_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    job_type: Mapped[str] = mapped_column(String(64), default="", index=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    # pending | running | succeeded | failed
+    idempotency_key: Mapped[str | None] = mapped_column(String(255), nullable=True, unique=True)
+    payload: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSON), default=dict)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    available_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    locked_by: Mapped[str] = mapped_column(String(128), default="")
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )

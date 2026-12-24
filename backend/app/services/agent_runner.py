@@ -33,6 +33,51 @@ DEFAULT_MAX_ITERATIONS = 10
 _llm_ctx: contextvars.ContextVar[tuple[str, str, str] | None] = contextvars.ContextVar(
     "llm_ctx", default=None
 )
+# 运行时附加参数（temperature 等）与最近一次 Gateway 调用的 usage/request id 引用。
+_llm_options: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "llm_options", default=None
+)
+_llm_result_meta: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
+    "llm_result_meta", default={}
+)
+
+
+def _record_llm_meta(values: dict[str, Any]) -> None:
+    current = dict(_llm_result_meta.get() or {})
+    for key, value in values.items():
+        if value is None or value == "":
+            continue
+        current[key] = value
+    _llm_result_meta.set(current)
+
+
+def _response_request_id(resp: Any) -> str:
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return ""
+    for name in (
+        "x-request-id",
+        "x-gateway-request-id",
+        "openai-request-id",
+        "x-correlation-id",
+    ):
+        value = headers.get(name) if hasattr(headers, "get") else None
+        if value:
+            return str(value)
+    return ""
+
+
+def _raise_llm_error(status_code: int, body: str) -> None:
+    text = body[:500] if status_code == 429 else body[:300]
+    if status_code == 429:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"LLM Gateway 配额/限流：{text}",
+        )
+    raise HTTPException(
+        status.HTTP_502_BAD_GATEWAY,
+        f"LLM 调用失败 {status_code}: {text}",
+    )
 TRACE_CLIP = 3000
 # 注入 LLM messages 的 tool content 上限（大于 TRACE_CLIP，避免专家多轮被巨型 MCP 回包拖慢）
 MESSAGE_TOOL_CLIP = 6000
@@ -81,6 +126,9 @@ async def _chat_completion(
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
+    options = _llm_options.get() or {}
+    if options.get("temperature") is not None:
+        payload["temperature"] = options["temperature"]
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -96,11 +144,16 @@ async def _chat_completion(
         async with httpx.AsyncClient(timeout=300) as owned:
             resp = await _post(owned)
     if resp.status_code >= 400:
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY,
-            f"LLM 调用失败 {resp.status_code}: {resp.text[:300]}",
-        )
-    return resp.json()
+        _raise_llm_error(resp.status_code, resp.text)
+    body = resp.json()
+    meta: dict[str, Any] = {
+        "request_id": _response_request_id(resp),
+        "model": str(body.get("model") or model) if isinstance(body, dict) else model,
+    }
+    if isinstance(body, dict) and isinstance(body.get("usage"), dict):
+        meta["usage"] = body["usage"]
+    _record_llm_meta(meta)
+    return body
 
 
 def _merge_tool_call_delta(acc: dict[int, dict[str, Any]], tc: dict[str, Any]) -> None:
@@ -225,11 +278,11 @@ async def _consume_chat_stream(
     saw_tool_calls = False
     coalescer = _StreamCoalescer(on_event)
     if resp.status_code >= 400:
-        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY,
-            f"LLM 调用失败 {resp.status_code}: {body}",
-        )
+        body = (await resp.aread()).decode("utf-8", errors="replace")
+        _raise_llm_error(resp.status_code, body)
+    request_id = _response_request_id(resp)
+    if request_id:
+        _record_llm_meta({"request_id": request_id})
     try:
         async for raw_line in resp.aiter_lines():
             line = (raw_line or "").strip()
@@ -242,6 +295,11 @@ async def _consume_chat_stream(
                 chunk = json.loads(data_str)
             except json.JSONDecodeError:
                 continue
+            if isinstance(chunk, dict):
+                if chunk.get("model"):
+                    _record_llm_meta({"model": str(chunk["model"])})
+                if isinstance(chunk.get("usage"), dict):
+                    _record_llm_meta({"usage": chunk["usage"]})
             choice = (chunk.get("choices") or [{}])[0]
             delta = choice.get("delta") or {}
             if not isinstance(delta, dict):
@@ -290,10 +348,18 @@ async def _chat_completion_stream(
     返回形如非流式 choice.message 的 dict（含 content / tool_calls）。
     """
     base, api_key, model = _llm_endpoint()
-    payload: dict[str, Any] = {"model": model, "messages": messages, "stream": True}
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
+    options = _llm_options.get() or {}
+    if options.get("temperature") is not None:
+        payload["temperature"] = options["temperature"]
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",

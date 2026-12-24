@@ -32,6 +32,9 @@ async def test_lifespan_shutdown_closes_mcp_pool(monkeypatch):
         "app.dws.builtin.ensure_dingtalk_capabilities", noop
     )
     monkeypatch.setattr(
+        "app.coding.builtin.ensure_coding_agent_capability", noop
+    )
+    monkeypatch.setattr(
         "app.services.workflow_triggers.start_scheduler", lambda: None
     )
     monkeypatch.setattr(

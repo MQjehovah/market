@@ -6,6 +6,9 @@ import CapabilityDetailView from '../views/CapabilityDetailView.vue'
 import WorkflowEditorView from '../views/WorkflowEditorView.vue'
 import WorkflowChatView from '../views/WorkflowChatView.vue'
 import ZeroEmployeeView from '../views/ZeroEmployeeView.vue'
+import AgentWizardView from '../views/AgentWizardView.vue'
+import AgentEditView from '../views/AgentEditView.vue'
+import AgentChatView from '../views/AgentChatView.vue'
 import ApprovalsView from '../views/ApprovalsView.vue'
 import MyCapabilitiesView from '../views/MyCapabilitiesView.vue'
 import MySecretsView from '../views/MySecretsView.vue'
@@ -18,6 +21,7 @@ const ADMIN_TITLES = {
   caps: '能力管理',
   users: '用户管理',
   gateway: 'MCP 网关',
+  llm: 'LLM 模块',
   tokens: '服务令牌',
   tools: '工具策略与审计'
 }
@@ -41,6 +45,9 @@ const router = createRouter({
     { path: '/workflows/:id/edit', component: WorkflowEditorView, props: true, meta: { title: '能力编排', auth: true, full: true } },
     { path: '/workflows/:id/chat', component: WorkflowChatView, props: true, meta: { title: '会话调试', auth: true } },
     { path: '/assistant', component: ZeroEmployeeView, meta: { title: '零号员工', auth: true } },
+    { path: '/agents/new', component: AgentWizardView, meta: { title: '创建 Agent', auth: true, full: true } },
+    { path: '/agents/:name/edit', component: AgentEditView, props: true, meta: { title: '编辑 Agent', auth: true, full: true } },
+    { path: '/agents/:name/chat', component: AgentChatView, props: true, meta: { title: 'Agent 会话调试', auth: true } },
     { path: '/approvals', component: ApprovalsView, meta: { title: '审批中心', auth: true } },
     { path: '/login', component: LoginView, meta: { title: '登录', blank: true } },
     { path: '/capabilities/:id', component: CapabilityDetailView, props: true, meta: { title: '能力详情' } },

@@ -22,10 +22,24 @@
       </aside>
 
       <section class="chat-main">
+        <div v-if="showDebug" class="debug-bar">
+          <span v-if="loopPhase" class="badge">阶段：{{ loopPhase }}</span>
+          <span v-if="contextStats.max_tokens" class="badge">
+            上下文 {{ contextStats.estimated_tokens || 0 }} / {{ contextStats.max_tokens }}
+          </span>
+          <span v-if="contextStats.layers && contextStats.layers.length" class="badge">
+            压缩：{{ contextStats.layers.join(' → ') }}
+          </span>
+          <span v-if="contextInfo.llm_module" class="badge">LLM 模块：{{ contextInfo.llm_module }}</span>
+          <span v-if="contextInfo.gateway_request_id" class="badge">Gateway：{{ contextInfo.gateway_request_id }}</span>
+          <span v-if="activeTeamStage" class="badge">团队：{{ activeTeamStage }}</span>
+          <span v-if="memoryUpdated" class="badge">记忆已更新</span>
+          <button class="btn btn-sm" type="button" @click="loadContext">刷新上下文</button>
+        </div>
         <div ref="scrollEl" class="messages">
           <div v-if="!messages.length && !sending" class="muted empty-hint">
-            <h2>零号员工</h2>
-            <p>我可以按你的身份查询工作台日程、云盘与会议，也可以回答问题、调用已授权工具。</p>
+            <h2>{{ title }}</h2>
+            <p>{{ subtitle }}</p>
           </div>
           <div v-for="m in messages" :key="m.id" class="msg" :class="m.role">
             <div class="bubble">
@@ -39,6 +53,11 @@
                   :title="t.result || '执行中…'"
                 >
                   {{ t.name }}{{ t.result === undefined ? ' …' : '' }}
+                </span>
+              </div>
+              <div v-if="m.stages && m.stages.length" class="tool-traces">
+                <span v-for="(s, si) in m.stages" :key="'stage-' + si" class="tool-chip done">
+                  {{ s.stage }} · {{ s.status }}
                 </span>
               </div>
               <div class="content">{{ m.content || (m.streaming ? '思考中…' : '') }}</div>
@@ -75,7 +94,7 @@
             v-model="draft"
             class="textarea"
             rows="2"
-            :placeholder="sending ? '零号员工正在思考…' : '输入消息，Enter 发送（Shift+Enter 换行）'"
+            :placeholder="sending ? `${title} 正在思考…` : '输入消息，Enter 发送（Shift+Enter 换行）'"
             @keydown.enter.exact.prevent="send"
           ></textarea>
           <button class="btn btn-primary" type="submit" :disabled="sending || !draft.trim()">
@@ -93,7 +112,15 @@ import { nextTick, onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
 import { formatDate } from '../utils/format'
 
-const AGENT_NAME = 'zero-employee'
+const props = defineProps({
+  agentName: { type: String, default: 'zero-employee' },
+  title: { type: String, default: '零号员工' },
+  subtitle: {
+    type: String,
+    default: '我可以按你的身份查询工作台日程、云盘与会议，也可以回答问题、调用已授权工具。'
+  },
+  showDebug: { type: Boolean, default: false }
+})
 
 const conversations = ref([])
 const conversationId = ref('')
@@ -104,6 +131,11 @@ const sending = ref(false)
 const decidingId = ref('')
 const error = ref('')
 const scrollEl = ref(null)
+const contextStats = ref({})
+const contextInfo = ref({})
+const loopPhase = ref('')
+const activeTeamStage = ref('')
+const memoryUpdated = ref(false)
 let seq = 0
 
 function nextId(prefix) {
@@ -113,10 +145,10 @@ function nextId(prefix) {
 
 function describeError(err) {
   if (err instanceof ApiError && err.status === 503) {
-    return '零号员工运行时暂未配置模型网关，请联系管理员配置 LLM 或个人模型密钥。'
+    return `${props.title} 运行时暂未配置模型网关，请联系管理员配置 LLM 或个人模型密钥。`
   }
   if (err instanceof ApiError && err.status === 403) {
-    return '无权使用零号员工：请联系管理员开通运行权限。'
+    return `无权使用 ${props.title}：请联系管理员开通运行权限。`
   }
   return err?.message || '请求失败'
 }
@@ -136,9 +168,27 @@ async function scrollToBottom() {
 
 async function loadConversations() {
   try {
-    conversations.value = await api.get(`/runtime/agents/${AGENT_NAME}/conversations`)
+    conversations.value = await api.get(`/runtime/agents/${props.agentName}/conversations`)
   } catch (err) {
     error.value = describeError(err)
+  }
+}
+
+async function loadContext() {
+  if (!conversationId.value) {
+    contextStats.value = {}
+    contextInfo.value = {}
+    return
+  }
+  try {
+    const info = await api.get(`/runtime/conversations/${conversationId.value}/context`)
+    contextInfo.value = info || {}
+    if (info?.context_stats && Object.keys(info.context_stats).length) {
+      contextStats.value = info.context_stats
+    }
+    loopPhase.value = info?.loop_phase || loopPhase.value
+  } catch {
+    // 调试信息失败不阻断会话
   }
 }
 
@@ -161,6 +211,11 @@ function newConversation() {
   approvals.value = []
   draft.value = ''
   error.value = ''
+  contextStats.value = {}
+  contextInfo.value = {}
+  loopPhase.value = ''
+  activeTeamStage.value = ''
+  memoryUpdated.value = false
 }
 
 async function openConversation(id) {
@@ -177,9 +232,11 @@ async function openConversation(id) {
         content: m.content || '',
         reasoning: '',
         tools: [],
+        stages: [],
         streaming: false
       }))
     await loadPendingApprovals(id)
+    await loadContext()
     await scrollToBottom()
   } catch (err) {
     error.value = describeError(err)
@@ -189,7 +246,7 @@ async function openConversation(id) {
 function ensureAssistantMessage() {
   let last = messages.value[messages.value.length - 1]
   if (!last || last.role !== 'assistant' || !last.streaming) {
-    last = { id: nextId('a'), role: 'assistant', content: '', reasoning: '', tools: [], streaming: true }
+    last = { id: nextId('a'), role: 'assistant', content: '', reasoning: '', tools: [], stages: [], streaming: true }
     messages.value.push(last)
     // 取响应式代理，保证流式增量触发视图更新
     last = messages.value[messages.value.length - 1]
@@ -216,6 +273,18 @@ function applyStreamEvent(event, assistant) {
     const name = event.name || 'tool'
     const hit = [...assistant.tools].reverse().find((t) => t.name === name && t.result === undefined)
     if (hit) hit.result = String(event.result ?? '').slice(0, 2000)
+  } else if (type === 'context_stats') {
+    contextStats.value = event.stats || {}
+  } else if (type === 'loop_phase') {
+    loopPhase.value = event.phase === 'adjust'
+      ? `adjust（${event.goal_met ? '已达标' : '继续调整'}）`
+      : (event.phase || '')
+  } else if (type === 'team_stage') {
+    const stage = { stage: event.stage || '', status: event.status || '' }
+    if (stage.stage) assistant.stages = [...(assistant.stages || []), stage]
+    activeTeamStage.value = event.status === 'done' ? '' : `${event.stage || ''} · ${event.status || ''}`
+  } else if (type === 'memory_updated' || type === 'reflection') {
+    memoryUpdated.value = true
   } else if (type === 'error') {
     error.value = event.error || '运行失败'
     assistant.streaming = false
@@ -234,14 +303,14 @@ async function send() {
   draft.value = ''
   try {
     if (!conversationId.value) {
-      const created = await api.post(`/runtime/agents/${AGENT_NAME}/conversations`, {
+      const created = await api.post(`/runtime/agents/${props.agentName}/conversations`, {
         title: '',
         channel: 'web',
         context: { source: 'market-web' }
       })
       conversationId.value = created.id
     }
-    messages.value.push({ id: nextId('u'), role: 'user', content: message, reasoning: '', tools: [], streaming: false })
+    messages.value.push({ id: nextId('u'), role: 'user', content: message, reasoning: '', tools: [], stages: [], streaming: false })
     await scrollToBottom()
     const assistant = ensureAssistantMessage()
     await api.streamPost(
@@ -274,6 +343,7 @@ async function send() {
     if (last && last.role === 'assistant') last.streaming = false
     await loadConversations()
     await loadPendingApprovals(conversationId.value)
+    await loadContext()
     await scrollToBottom()
   }
 }
@@ -332,6 +402,9 @@ onMounted(async () => {
 .conv-time { font-size: 11px; }
 .empty-conv { padding: 8px; }
 .chat-main { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--panel, #fff); }
+.debug-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--hover, #f9fafb); font-size: 12px; }
+.debug-bar .badge { font-size: 11px; }
+.debug-bar .btn { margin-left: auto; }
 .messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; min-height: 340px; max-height: 60vh; }
 .empty-hint { margin: auto; text-align: center; max-width: 420px; }
 .empty-hint h2 { margin: 0 0 8px; font-size: 20px; }

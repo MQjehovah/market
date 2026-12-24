@@ -6,7 +6,7 @@
         <p class="muted small">Market 托管的公司 AI 工作助手：会话、工具调用与人工审批均由平台统一治理。</p>
       </div>
     </header>
-    <ZeroEmployeeChat />
+    <ZeroEmployeeChat title="零号员工" :show-debug="true" />
   </main>
 </template>
 

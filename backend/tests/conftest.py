@@ -62,6 +62,24 @@ def _disable_workflow_scheduler():
     workflow_triggers.start_scheduler = original
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _disable_agent_job_worker():
+    """测试进程禁用 Agent 后台任务 worker，由用例显式调用 process_due_jobs 驱动。"""
+    from app.services.agent_runtime import background
+
+    original_start = background.start_job_worker
+    original_stop = background.stop_job_worker
+
+    async def _noop_stop():
+        return None
+
+    background.start_job_worker = lambda: None
+    background.stop_job_worker = _noop_stop
+    yield
+    background.start_job_worker = original_start
+    background.stop_job_worker = original_stop
+
+
 @pytest.fixture
 async def client():
     # 每个用例清空表，避免跨用例脏数据（同进程共用 :memory: StaticPool）

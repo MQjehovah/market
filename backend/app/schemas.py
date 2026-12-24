@@ -720,6 +720,70 @@ class RuntimeTaskOut(BaseModel):
         default_factory=list,
         description="执行步骤轨迹（LLM/工具/技能/连接器调用）；仅 include_trace=true 时由接口回传",
     )
+    llm_module: str = ""
+    gateway_request_id: str = ""
+    gateway_usage: Any = None
+
+
+class AgentWizardRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    display_name: str = Field(default="", max_length=255)
+    description: str = Field(default="", max_length=20000)
+    prompt: str = Field(default="", max_length=200000)
+    template: str = Field(default="general", max_length=50)
+    dependencies: list[AssembleDependency] = Field(default_factory=list)
+    runtime: dict[str, Any] = Field(default_factory=dict)
+    visibility: str = Field(default="private", max_length=20)
+    category: str = Field(default="", max_length=100)
+    tags: list[str] = Field(default_factory=list)
+
+
+class AgentWizardOut(BaseModel):
+    id: str
+    name: str
+    version: str
+    visibility: str = "private"
+    status: str = "draft"
+
+
+class LLMModuleCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    display_name: str = Field(default="", max_length=255)
+    description: str = Field(default="", max_length=20000)
+    model: str = Field(min_length=1, max_length=255)
+    provider: str = Field(default="gateway", max_length=64)
+    context_window: int = Field(default=0, ge=0)
+    supports_tools: bool = True
+    supports_streaming: bool = True
+    tags: list[str] = Field(default_factory=list)
+
+
+class LLMModuleUpdate(BaseModel):
+    display_name: str | None = Field(default=None, max_length=255)
+    description: str | None = Field(default=None, max_length=20000)
+    model: str | None = Field(default=None, max_length=255)
+    provider: str | None = Field(default=None, max_length=64)
+    context_window: int | None = Field(default=None, ge=0)
+    supports_tools: bool | None = None
+    supports_streaming: bool | None = None
+    enabled: bool | None = None
+    tags: list[str] | None = None
+
+
+class LLMModuleOut(BaseModel):
+    id: str
+    name: str
+    display_name: str = ""
+    description: str = ""
+    model: str
+    provider: str = "gateway"
+    context_window: int = 0
+    supports_tools: bool = True
+    supports_streaming: bool = True
+    enabled: bool = True
+    tags: list[str] = Field(default_factory=list)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class AgentEditOut(BaseModel):
@@ -727,6 +791,7 @@ class AgentEditOut(BaseModel):
     prompt: str = ""
     dependencies: list[dict[str, str]] = Field(default_factory=list)
     base_version: str = ""
+    runtime: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentEditSave(BaseModel):
@@ -736,6 +801,7 @@ class AgentEditSave(BaseModel):
     tags: list[str] = Field(default_factory=list)
     new_version: str = Field(default="", max_length=50, description="留空则基于最新版本 patch+1")
     dependencies: list[AssembleDependency] = Field(default_factory=list)
+    runtime: dict[str, Any] | None = None
 
 
 class SkillEditOut(BaseModel):
@@ -1123,6 +1189,9 @@ class AgentChatOut(BaseModel):
     steps: list[dict[str, Any]] = Field(default_factory=list)
     approvals: list[ToolApprovalOut] = Field(default_factory=list)
     message_id: str = ""
+    llm_module: str = ""
+    gateway_request_id: str = ""
+    gateway_usage: Any = None
 
 
 class ToolApprovalDecisionRequest(BaseModel):

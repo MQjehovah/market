@@ -16,10 +16,15 @@ class LoopConfig:
     strategy: str = "react"
     max_iterations: int | None = None
     plan_mode: bool = False
+    max_execute_rounds_before_eval: int = 3
+    max_team_loops: int = 2
 
 
 @dataclass(frozen=True)
 class ModelConfig:
+    # LLM 是底层 Runtime 模块（与 loop/context 同层）；module 为主字段，
+    # capability 仅为旧配置兼容别名。
+    module: str = ""
     capability: str = ""
     version: str = ""
     temperature: float | None = None
@@ -116,6 +121,10 @@ def _parse_loop(raw: Any) -> LoopConfig:
         strategy=strategy,
         max_iterations=_positive_int(data.get("max_iterations"), None),
         plan_mode=_bool(data.get("plan_mode"), False),
+        max_execute_rounds_before_eval=(
+            _positive_int(data.get("max_execute_rounds_before_eval"), 3) or 3
+        ),
+        max_team_loops=_non_negative_int(data.get("max_team_loops"), 2),
     )
 
 
@@ -127,8 +136,10 @@ def _parse_model(raw: Any) -> ModelConfig:
         temp = float(value)
         if 0.0 <= temp <= 2.0:
             temperature = temp
+    module_name = _str(data.get("module"), "") or _str(data.get("capability"), "")
     return ModelConfig(
-        capability=_str(data.get("capability"), ""),
+        module=module_name,
+        capability=module_name,
         version=_str(data.get("version"), ""),
         temperature=temperature,
     )

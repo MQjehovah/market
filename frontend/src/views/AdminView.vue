@@ -23,6 +23,7 @@ import PackagePreview from '../components/PackagePreview.vue'
 import AdminTrialPanel from '../components/AdminTrialPanel.vue'
 import RegistryImportPanel from '../components/RegistryImportPanel.vue'
 import AdminTokensPanel from '../components/AdminTokensPanel.vue'
+import AdminLLMPanel from '../components/AdminLLMPanel.vue'
 import AdminWorkflowRunsPanel from '../components/AdminWorkflowRunsPanel.vue'
 import AdminToolPoliciesPanel from '../components/AdminToolPoliciesPanel.vue'
 import ConfirmActionModal from '../components/ConfirmActionModal.vue'
@@ -32,11 +33,12 @@ const router = useRouter()
 
 const __API_BASE__ = (import.meta.env.BASE_URL || '/').replace(/\/$/, '') + '/api'
 
-const SECTIONS = ['caps', 'users', 'gateway', 'tokens', 'tools', 'runs']
+const SECTIONS = ['caps', 'users', 'gateway', 'llm', 'tokens', 'tools', 'runs']
 const SECTION_META = {
   caps: { label: '能力管理', hint: '审核上架、下架归档统一管理' },
   users: { label: '用户管理', hint: '按姓名、工号或部门查找，再改角色和启停' },
   gateway: { label: 'MCP 网关', hint: '把 stdio / HTTP / SSE 统一暴露为 HTTP 端点，供 Dify / Agent 接入' },
+  llm: { label: 'LLM 模块', hint: '底层 Runtime 能力模块（与 loop 同层）：登记 Gateway 模型目录元数据，供 Agent runtime.model.module 引用' },
   tools: { label: '工具策略与审计', hint: '工具调用 allow/deny/需审批策略、调用审计与审批记录' },
   tokens: {
     label: '服务令牌',
@@ -1453,6 +1455,8 @@ watch(
           </div>
         </div>
       </section>
+
+      <AdminLLMPanel v-else-if="section === 'llm'" />
 
       <AdminTokensPanel v-else-if="section === 'tokens'" />
 

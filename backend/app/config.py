@@ -134,6 +134,16 @@ class Settings(BaseSettings):
     router_admin_url: str = "https://ai.xzrobot.com/router"
     router_base_url: str = "https://ai.xzrobot.com/router/v1"
     agent_max_iterations: int = 20
+    # 未在 Agent runtime.context.max_tokens / LLM 能力中声明上下文窗口时的默认预算
+    agent_default_context_tokens: int = 32000
+    # 后台摘要/反思/记忆抽取任务
+    agent_background_jobs_in_app: bool = True
+    agent_background_worker_interval: int = 5
+    agent_background_job_timeout: int = 90
+    # 编程工具隔离执行后端（独立 coding-runner 服务）
+    coding_runner_url: str = "http://127.0.0.1:8094"
+    coding_runner_token: str = ""
+    coding_runner_timeout: int = 120
 
     # runtime 调用授权：只有这些角色可以调用/执行能力（工具调用、Agent 任务、技能激活、
     # MCP 安装、工作流执行、A2A 委派）。默认仅管理员，可配成 "admin,user" 等。

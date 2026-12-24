@@ -11,11 +11,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import AgentConversation, AgentMessage, AgentRun, Capability, ToolApproval
+from app.models import (
+    AgentConversation,
+    AgentConversationSummary,
+    AgentMessage,
+    AgentRun,
+    Capability,
+    ToolApproval,
+)
 from app.services import agent_runner
+from app.services.agent_runtime.background import enqueue_job
 from app.services.agent_runtime.definition import load_agent_definition
-from app.services.agent_runtime.loop import run_react_loop
+from app.services.agent_runtime.loop import dispatch_agent_loop
+from app.services.agent_runtime.memory import detect_correction, record_correction
 from app.services.agent_runtime.tools import _utcnow, prepare_runtime
+from app.services.capability_secrets import is_service_identity
 
 EventCallback = Any
 
@@ -60,6 +70,98 @@ def _system_content(prepared: Any) -> str:
     return f"{static}\n\n{dynamic}" if dynamic else static
 
 
+def _is_shared_context(conversation: AgentConversation | None) -> bool:
+    if conversation is None:
+        return False
+    if (conversation.channel or "").lower() in ("group", "im-group"):
+        return True
+    context = conversation.context or {}
+    return bool(context.get("group_context") or context.get("shared_context"))
+
+
+async def _conversation_summary(db: AsyncSession, conversation_id: str) -> str:
+    row = await db.scalar(
+        select(AgentConversationSummary).where(
+            AgentConversationSummary.conversation_id == conversation_id
+        )
+    )
+    return (row.summary or "").strip() if row is not None else ""
+
+
+async def _enqueue_post_run_jobs(
+    db: AsyncSession,
+    user: Any,
+    cap: Capability,
+    prepared: Any,
+    *,
+    run: AgentRun | None,
+    conversation: AgentConversation | None,
+    result: dict[str, Any],
+    task_text: str,
+    messages: list[dict[str, Any]],
+) -> None:
+    if result.get("status") != "completed":
+        return
+    runtime = prepared.definition.runtime
+    run_id = str((run.id if run is not None else result.get("run_id")) or "")
+    conversation_id = str(
+        (conversation.id if conversation is not None else result.get("conversation_id")) or ""
+    )
+    service_identity = is_service_identity(user)
+    model_module = getattr(prepared.llm_module, "name", "") or ""
+    queued = False
+    if conversation is not None and run is not None:
+        non_system = [m for m in messages if m.get("role") != "system"]
+        turn_messages = len(non_system) + (1 if result.get("output") else 0)
+        threshold = max(2, int(runtime.context.sliding_window_size or 10))
+        if turn_messages >= threshold:
+            await enqueue_job(
+                db,
+                "session_summary",
+                {
+                    "conversation_id": conversation.id,
+                    "agent_name": cap.name,
+                    "user_id": getattr(user, "id", ""),
+                    "service_identity": service_identity,
+                    "model_module": model_module,
+                },
+                idempotency_key=f"summary:{conversation.id}:{run.id}",
+            )
+            queued = True
+    if runtime.reflection.enabled and runtime.reflection.trigger == "on_finish":
+        snapshot = []
+        for message in messages[-30:]:
+            role = message.get("role")
+            if role not in ("user", "assistant", "tool"):
+                continue
+            snapshot.append(
+                {
+                    "role": role,
+                    "content": agent_runner._clip(str(message.get("content") or ""), 2000),
+                    "tool_calls": message.get("tool_calls") or [],
+                }
+            )
+        await enqueue_job(
+            db,
+            "task_reflection",
+            {
+                "agent_name": cap.name,
+                "user_id": getattr(user, "id", ""),
+                "run_id": run_id,
+                "conversation_id": conversation_id,
+                "task": task_text[:2000],
+                "messages": snapshot,
+                "save_to_memory": bool(runtime.reflection.save_to_memory),
+                "service_identity": service_identity,
+                "model_module": model_module,
+            },
+            idempotency_key=f"reflection:{run_id}" if run_id else None,
+        )
+        queued = True
+    if queued:
+        await db.commit()
+
+
 async def run_chat_turn(
     db: AsyncSession,
     user: Any,
@@ -80,9 +182,11 @@ async def run_chat_turn(
             "Agent 运行时未配置模型网关，请完成企业登录或个人模型密钥配置",
         )
     definition = load_agent_definition(cap)
+    shared_context = _is_shared_context(conversation)
     history = await _history_messages(
         db, conversation.id, definition.runtime.context.max_history_messages
     )
+    rolling_summary = await _conversation_summary(db, conversation.id)
     run = AgentRun(
         conversation_id=conversation.id,
         agent_id=cap.id,
@@ -105,19 +209,48 @@ async def run_chat_turn(
             created_at=_utcnow(),
         )
     )
+    correction_added = False
+    if (
+        definition.runtime.memory.enabled
+        and not shared_context
+        and not is_service_identity(user)
+        and detect_correction(text)
+    ):
+        item = await record_correction(
+            db,
+            agent_name=cap.name,
+            owner_user_id=user.id,
+            content=text,
+        )
+        correction_added = item is not None
     conversation.updated_at = _utcnow()
     await db.commit()
+    if correction_added and on_event is not None:
+        await agent_runner._emit(on_event, {"type": "memory_updated", "category": "correction"})
 
     ctx_token = agent_runner._llm_ctx.set(credentials) if credentials else None
     prepared = None
     try:
-        prepared = await prepare_runtime(db, user, cap)
-        messages = [
+        prepared = await prepare_runtime(
+            db,
+            user,
+            cap,
+            task_text=text,
+            shared_context=shared_context,
+        )
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": _system_content(prepared)},
-            *history,
-            {"role": "user", "content": text},
         ]
-        return await run_react_loop(
+        if rolling_summary:
+            messages.extend(
+                [
+                    {"role": "user", "content": f"[历史对话摘要]\n{rolling_summary}"},
+                    {"role": "assistant", "content": "已了解历史摘要，继续对话。"},
+                ]
+            )
+        messages.extend(history)
+        messages.append({"role": "user", "content": text})
+        result = await dispatch_agent_loop(
             db,
             user,
             cap,
@@ -134,6 +267,18 @@ async def run_chat_turn(
             approval_mode="pause",
             started_mono=time.monotonic(),
         )
+        await _enqueue_post_run_jobs(
+            db,
+            user,
+            cap,
+            prepared,
+            run=run,
+            conversation=conversation,
+            result=result,
+            task_text=text,
+            messages=messages,
+        )
+        return result
     except Exception as exc:
         await _mark_run_failed(db, run, exc)
         raise
@@ -158,16 +303,19 @@ async def run_stateless_agent(
     """无状态 Agent 运行：复用同一 Runtime，不写会话记忆，审批 fail-closed。"""
     if on_event is not None:
         await agent_runner._emit(on_event, {"type": "status", "phase": "resolving_deps"})
-    prepared = await prepare_runtime(db, user, cap, extra_deps=extra_deps)
-    if on_event is not None:
-        await agent_runner._emit(on_event, {"type": "status", "phase": "ready"})
     ctx_token = agent_runner._llm_ctx.set(credentials) if credentials else None
+    prepared = None
     try:
+        prepared = await prepare_runtime(
+            db, user, cap, extra_deps=extra_deps, task_text=task_text
+        )
+        if on_event is not None:
+            await agent_runner._emit(on_event, {"type": "status", "phase": "ready"})
         messages = [
             {"role": "system", "content": _system_content(prepared)},
             {"role": "user", "content": task_text},
         ]
-        result = await run_react_loop(
+        result = await dispatch_agent_loop(
             db,
             user,
             cap,
@@ -188,15 +336,31 @@ async def run_stateless_agent(
             usage_action="agent_run",
             usage_payload={"task": task_text[:500]},
         )
-        return {
+        await _enqueue_post_run_jobs(
+            db,
+            user,
+            cap,
+            prepared,
+            run=None,
+            conversation=None,
+            result=result,
+            task_text=task_text,
+            messages=messages,
+        )
+        payload = {
             "mode": "llm",
             "output": result.get("output") or "",
             "runtime": prepared.runtime,
             "tool_calls": result.get("tool_calls", 0),
             "steps": result.get("steps") or [],
         }
+        for key in ("llm_module", "gateway_request_id", "gateway_usage"):
+            if key in result:
+                payload[key] = result[key]
+        return payload
     finally:
-        await prepared.bridge.close()
+        if prepared is not None:
+            await prepared.bridge.close()
         if ctx_token is not None:
             agent_runner._llm_ctx.reset(ctx_token)
 
@@ -256,8 +420,15 @@ async def resume_run(
     ctx_token = agent_runner._llm_ctx.set(credentials) if credentials else None
     prepared = None
     try:
-        prepared = await prepare_runtime(db, owner, cap)
-        return await run_react_loop(
+        shared_context = _is_shared_context(conversation)
+        prepared = await prepare_runtime(
+            db,
+            owner,
+            cap,
+            task_text=run.input_text or "",
+            shared_context=shared_context,
+        )
+        result = await dispatch_agent_loop(
             db,
             owner,
             cap,
@@ -275,7 +446,21 @@ async def resume_run(
             decisions=decisions,
             approval_mode="pause",
             started_mono=time.monotonic(),
+            gateway_meta=dict(state.get("gateway_meta") or {}),
+            loop_state=state,
         )
+        await _enqueue_post_run_jobs(
+            db,
+            owner,
+            cap,
+            prepared,
+            run=run,
+            conversation=conversation,
+            result=result,
+            task_text=run.input_text or "",
+            messages=messages,
+        )
+        return result
     except Exception as exc:
         await _mark_run_failed(db, run, exc)
         raise

@@ -17,6 +17,7 @@ from app.routers import (
     admin,
     agent_chat,
     agent_edit,
+    agent_wizard,
     assemble,
     auth,
     authoring,
@@ -36,6 +37,7 @@ from app.routers import (
     workflows,
     triggers,
     mcp_gateway,
+    llm_modules,
 )
 from app.models import MCPGatewayServer
 from app.seed import seed_if_empty
@@ -61,19 +63,28 @@ async def lifespan(app: FastAPI):
     async with SessionLocal() as session:
         await seed_if_empty(session)
         from app.dws.builtin import ensure_dingtalk_capabilities
+        from app.coding.builtin import ensure_coding_agent_capability
 
         await ensure_dingtalk_capabilities(session)
+        await ensure_coding_agent_capability(session)
         await session.commit()
     from app.services.workflow_triggers import start_scheduler, stop_scheduler
     from app.services.triggers import start_trigger_scheduler, stop_trigger_scheduler
+    from app.services.agent_runtime.background import (
+        start_job_worker,
+        stop_job_worker,
+    )
 
     if get_settings().workflow_scheduler_in_app:
         start_scheduler()
     if get_settings().trigger_scheduler_in_app:
         start_trigger_scheduler()
+    if get_settings().agent_background_jobs_in_app:
+        start_job_worker()
     try:
         yield
     finally:
+        await stop_job_worker()
         await stop_trigger_scheduler()
         await stop_scheduler()
         try:
@@ -145,6 +156,9 @@ app.include_router(agent_chat.router)
 app.include_router(agent_chat.admin_policy_router)
 app.include_router(agent_chat.admin_audit_router)
 app.include_router(agent_edit.router)
+app.include_router(agent_wizard.router)
+app.include_router(llm_modules.admin_router)
+app.include_router(llm_modules.runtime_router)
 app.include_router(skill_edit.router)
 app.include_router(tool_edit.router)
 app.include_router(mcp_edit.router)

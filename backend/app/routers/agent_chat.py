@@ -11,7 +11,14 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
 from app.auth import CurrentUser, DbSession
-from app.models import Capability, ToolApproval, ToolInvocation, User
+from app.models import (
+    AgentReflection,
+    AgentRun,
+    Capability,
+    ToolApproval,
+    ToolInvocation,
+    User,
+)
 from app.permissions import require_permission, require_runtime_access
 from app.schemas import (
     AgentChatOut,
@@ -32,6 +39,7 @@ from app.schemas import (
 from app.services import agent_chat as chat_service
 from app.services import agent_runner, router_key
 from app.services.admin_audit import record_admin_action
+from app.services.agent_runtime.memory import MemoryService, serialize_memory
 from app.services.marketplace import resolve_capability
 from app.services.tool_governance import (
     approval_summary,
@@ -268,6 +276,109 @@ async def decide_approval(
         credentials_for_user=router_key.personal_gateway_credentials,
     )
     return ToolApprovalDecisionOut.model_validate(result)
+
+
+@router.get("/api/runtime/conversations/{conversation_id}/context")
+async def get_conversation_context(
+    conversation_id: str,
+    db: DbSession,
+    user: CurrentUser,
+):
+    conversation = await chat_service.get_conversation(db, user, conversation_id)
+    run = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.conversation_id == conversation.id)
+        .order_by(AgentRun.created_at.desc())
+        .limit(1)
+    )
+    state = dict(run.state or {}) if run is not None else {}
+    return {
+        "conversation_id": conversation.id,
+        "agent_name": conversation.agent_name,
+        "run_id": run.id if run is not None else "",
+        "run_status": run.status if run is not None else "",
+        "context_stats": state.get("context_stats") or {},
+        "loop_phase": state.get("loop_phase") or "",
+        "plan_text": state.get("plan_text") or "",
+        "llm_module": state.get("llm_module") or state.get("model_capability") or "",
+        "gateway_request_id": state.get("gateway_request_id") or "",
+        "gateway_usage": state.get("gateway_usage"),
+        "team_state": state.get("team_state") or {},
+    }
+
+
+@router.get("/api/runtime/agents/{name}/memories")
+async def list_agent_memories(
+    name: str,
+    db: DbSession,
+    user: CurrentUser,
+    category: str | None = None,
+    limit: int = Query(100, ge=1, le=500),
+    include_global: bool = True,
+    all: bool = False,
+):
+    await _resolve_agent(db, user, name)
+    rows = await MemoryService.list(
+        db,
+        name,
+        user.id,
+        include_global=include_global,
+        category=category,
+        limit=limit,
+        all_users=bool(all and user.role == "admin"),
+    )
+    return [serialize_memory(row) for row in rows]
+
+
+@router.delete("/api/runtime/agents/{name}/memories/{memory_id}")
+async def delete_agent_memory(
+    name: str,
+    memory_id: str,
+    db: DbSession,
+    user: CurrentUser,
+):
+    await _resolve_agent(db, user, name)
+    await MemoryService.delete(
+        db,
+        memory_id,
+        owner_user_id=user.id,
+        is_admin=user.role == "admin",
+        agent_name=name,
+    )
+    await db.commit()
+    return {"ok": True}
+
+
+@router.get("/api/runtime/agents/{name}/reflections")
+async def list_agent_reflections(
+    name: str,
+    db: DbSession,
+    user: CurrentUser,
+    limit: int = Query(50, ge=1, le=200),
+):
+    await _resolve_agent(db, user, name)
+    stmt = select(AgentReflection).where(AgentReflection.agent_name == name)
+    if user.role != "admin":
+        stmt = stmt.where(AgentReflection.user_id == user.id)
+    rows = (
+        await db.scalars(
+            stmt.order_by(AgentReflection.created_at.desc()).limit(limit)
+        )
+    ).all()
+    return [
+        {
+            "id": row.id,
+            "run_id": row.run_id,
+            "conversation_id": row.conversation_id,
+            "agent_name": row.agent_name,
+            "user_id": row.user_id,
+            "summary": row.summary,
+            "lessons": list(row.lessons or []),
+            "score": row.score,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in rows
+    ]
 
 
 # ------------------------------------------------------------------ #
