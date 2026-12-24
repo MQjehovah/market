@@ -19,7 +19,6 @@ from app.models import (
     AgentReflection,
     User,
 )
-from app.services import agent_runner
 from app.services.agent_runtime.memory import MemoryService
 
 logger = logging.getLogger("market.agent_reflection")
@@ -172,46 +171,23 @@ async def _message_content(response: Any) -> str:
     return str(response or "")
 
 
-class _SimpleExecutor:
-    """轻量同步执行器：供背景任务复用已有 Gateway 客户端。"""
-
-    def __init__(self, credentials: tuple[str, str, str]) -> None:
-        self.credentials = credentials
-        self.last_meta: dict[str, Any] = {}
-
-    async def chat(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        *,
-        stream: bool = False,
-        on_event: Any = None,
-        emit_tokens: bool = True,
-        client: Any = None,
-        temperature: float | None = None,
-    ) -> dict[str, Any]:
-        token = agent_runner._llm_ctx.set(self.credentials)
-        try:
-            data = await agent_runner._chat_completion(messages, tools or [], client=client)
-            choice = (data.get("choices") or [{}])[0]
-            message = choice.get("message") or {}
-            return message if isinstance(message, dict) else {"role": "assistant", "content": str(message)}
-        finally:
-            agent_runner._llm_ctx.reset(token)
-
-    async def chat_text(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        temperature: float | None = None,
-    ) -> str:
-        message = await self.chat(messages)
-        return await _message_content(message)
-
-
 async def _background_executor(db: AsyncSession, payload: dict[str, Any]) -> Any:
     """按运行身份解析后台任务凭据：个人用户只用个人 key，系统任务用平台 key。"""
+    from app.services.agent_runtime.definition import ModelConfig
+    from app.services.agent_runtime.llm import LLMCapabilityExecutor, resolve_llm_capability
+
     service_identity = bool(payload.get("service_identity"))
+    user_id = str(payload.get("user_id") or "")
+    user = await db.get(User, user_id) if user_id else None
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "后台任务所属用户不存在")
+    model_cfg = ModelConfig(
+        capability=str(payload.get("model_capability") or ""),
+        version=str(payload.get("model_version") or ""),
+    )
+    capability = None
+    if model_cfg.capability:
+        capability = await resolve_llm_capability(db, user, model_cfg)
     if service_identity:
         settings = get_settings()
         if not (
@@ -221,13 +197,12 @@ async def _background_executor(db: AsyncSession, payload: dict[str, Any]) -> Any
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 "后台任务未配置平台模型网关",
             )
-        return _SimpleExecutor(
-            (settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+        return LLMCapabilityExecutor(
+            db,
+            user,
+            capability=capability,
+            credentials=(settings.llm_base_url, settings.llm_api_key, settings.llm_model),
         )
-    user_id = str(payload.get("user_id") or "")
-    user = await db.get(User, user_id) if user_id else None
-    if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "后台任务所属用户不存在")
     from app.services.router_key import personal_gateway_credentials
 
     credentials = personal_gateway_credentials(user)
@@ -236,7 +211,9 @@ async def _background_executor(db: AsyncSession, payload: dict[str, Any]) -> Any
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "缺少个人 Gateway 密钥，请先完成企业登录或个人网关密钥配置",
         )
-    return _SimpleExecutor(credentials)
+    return LLMCapabilityExecutor(
+        db, user, capability=capability, credentials=credentials
+    )
 
 
 class ReflectionService:

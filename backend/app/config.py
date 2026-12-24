@@ -134,6 +134,8 @@ class Settings(BaseSettings):
     router_admin_url: str = "https://ai.xzrobot.com/router"
     router_base_url: str = "https://ai.xzrobot.com/router/v1"
     agent_max_iterations: int = 20
+    # 未在 Agent runtime.context.max_tokens / LLM 能力中声明上下文窗口时的默认预算
+    agent_default_context_tokens: int = 32000
     # 后台摘要/反思/记忆抽取任务
     agent_background_jobs_in_app: bool = True
     agent_background_worker_interval: int = 5

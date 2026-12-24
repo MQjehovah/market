@@ -45,6 +45,12 @@ def read_prompt_deps(cap: Capability) -> tuple[str, list[dict[str, str]]]:
     return _prompt_deps_from_files(read_capability_files(cap))
 
 
+def read_runtime_config(cap: Capability) -> dict[str, Any]:
+    meta = parse_plugin_meta(read_capability_files(cap))
+    value = meta.get("runtime")
+    return dict(value) if isinstance(value, dict) else {}
+
+
 async def _agent_versions(db: AsyncSession, name: str) -> list[Capability]:
     rows = (
         await db.scalars(
@@ -76,6 +82,7 @@ def build_agent_package(
     version: str,
     prompt: str,
     deps: list[dict[str, str]],
+    runtime: dict[str, Any] | None = None,
 ) -> bytes:
     """重建 agent 插件包：保留附属文件（TEAM/skills/mcps…），替换 plugin.json 与 agents/<name>.md。"""
     files: dict[str, bytes] = {}
@@ -87,7 +94,13 @@ def build_agent_package(
                 continue  # 主提示词文件由下方重建
             files[fname] = content
     files["plugin.json"] = build_plugin_json(
-        name=name, description=description, version=version, role=name, editable=True, dependencies=deps
+        name=name,
+        description=description,
+        version=version,
+        role=name,
+        editable=True,
+        dependencies=deps,
+        runtime=runtime,
     )
     files[agent_md_path(name)] = build_agent_md(name, description, prompt)
     buf = io.BytesIO()
@@ -140,6 +153,12 @@ async def save_version(
         core_text_files=frozenset({"plugin.json", "agents/*.md"}),
     )
     inherit_prompt, _ = _prompt_deps_from_files(inherit_files)
+    inherit_runtime = parse_plugin_meta(inherit_files).get("runtime")
+    runtime = (
+        data.runtime
+        if data.runtime is not None
+        else (inherit_runtime if isinstance(inherit_runtime, dict) else {})
+    )
 
     if draft is not None:
         if user.role != "admin" and draft.author_id != user.id:
@@ -199,6 +218,7 @@ async def save_version(
         version=cap.version,
         prompt=prompt,
         deps=deps,
+        runtime=runtime,
     )
     info = get_storage().save(cap.id, f"{cap.name}-{cap.version}.zip", io.BytesIO(pkg))
     db.add(

@@ -4,7 +4,7 @@ from fastapi import APIRouter
 
 from app.auth import CurrentUser, DbSession, OptionalUser
 from app.schemas import AgentEditOut, AgentEditSave
-from app.services.agent_editor import get_editable, save_version
+from app.services.agent_editor import get_editable, read_runtime_config, save_version
 from app.services.capabilities import to_capability_out
 
 router = APIRouter(prefix="/api/agents", tags=["agent-edit"])
@@ -16,6 +16,7 @@ def _to_out(cap, prompt: str, deps: list[dict], base_version: str) -> AgentEditO
         prompt=prompt,
         dependencies=deps,
         base_version=base_version,
+        runtime=read_runtime_config(cap),
     )
 
 

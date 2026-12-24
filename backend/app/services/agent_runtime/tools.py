@@ -17,6 +17,7 @@ from app.models import AgentConversation, AgentRun, Capability, ToolApproval, To
 from app.services import agent_runner
 from app.services.agent_runtime.context import ContextManager
 from app.services.agent_runtime.definition import AgentDefinition, load_agent_definition
+from app.services.agent_runtime.llm import LLMCapabilityExecutor, resolve_llm_capability
 from app.services.agent_runtime.memory import MemoryService, record_failure_lesson
 from app.services.capability_secrets import (
     is_service_identity,
@@ -52,6 +53,9 @@ class PreparedRuntime:
     context_manager: ContextManager
     memory_items: list[Any] = field(default_factory=list)
     shared_context: bool = False
+    llm_capability: Any = None
+    llm_metadata: dict[str, Any] = field(default_factory=dict)
+    llm_executor: Any = None
 
 
 def _merge_runtime_buckets(target: dict[str, Any], extra: dict[str, Any]) -> None:
@@ -77,7 +81,7 @@ def _user_context_text(user: Any) -> str:
     return f"当前用户：{label}"
 
 
-async def _llm_summary_fn(messages: list[dict[str, Any]]) -> str:
+async def _llm_summary_fn(executor: Any, messages: list[dict[str, Any]]) -> str:
     """上下文 LLM 摘要（失败由 ContextManager 降级为规则折叠）。"""
     from app.services.agent_runtime.reflection import (
         SUMMARY_SYSTEM_PROMPT,
@@ -85,15 +89,12 @@ async def _llm_summary_fn(messages: list[dict[str, Any]]) -> str:
     )
 
     content = summarize_messages(messages, 6000)
-    data = await agent_runner._chat_completion(
+    return await executor.chat_text(
         [
             {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
             {"role": "user", "content": content},
-        ],
-        [],
+        ]
     )
-    message = ((data.get("choices") or [{}])[0].get("message") or {}) if isinstance(data, dict) else {}
-    return str(message.get("content") or "")
 
 
 async def prepare_runtime(
@@ -107,6 +108,18 @@ async def prepare_runtime(
 ) -> PreparedRuntime:
     """解析人设/依赖、连接 MCP、生成 system prompt 与工具定义。"""
     definition = load_agent_definition(cap)
+    llm_capability = await resolve_llm_capability(db, user, definition.runtime.model)
+    llm_metadata = (
+        LLMCapabilityExecutor(db, user, capability=llm_capability).metadata
+        if llm_capability is not None
+        else {}
+    )
+    llm_executor = LLMCapabilityExecutor(
+        db,
+        user,
+        capability=llm_capability,
+        temperature=definition.runtime.model.temperature,
+    )
     runtime = await _resolve_manifest(db, user, definition.dependencies or [])
     if extra_deps:
         extra = await _resolve_manifest(db, user, extra_deps)
@@ -218,7 +231,23 @@ async def prepare_runtime(
                     if system_dynamic
                     else f"## 记忆上下文\n\n{memory_text}"
                 )
-        summary_fn = _llm_summary_fn if definition.runtime.context.max_tokens > 0 else None
+        from dataclasses import replace as dataclass_replace
+
+        from app.config import get_settings
+
+        effective_max_tokens = (
+            definition.runtime.context.max_tokens
+            or int(llm_metadata.get("context_window") or 0)
+            or int(get_settings().agent_default_context_tokens or 0)
+        )
+        context_config = dataclass_replace(
+            definition.runtime.context, max_tokens=effective_max_tokens
+        )
+
+        async def _summary(messages: list[dict[str, Any]]) -> str:
+            return await _llm_summary_fn(llm_executor, messages)
+
+        summary_fn = _summary if effective_max_tokens > 0 else None
         return PreparedRuntime(
             definition=definition,
             runtime=runtime,
@@ -227,11 +256,12 @@ async def prepare_runtime(
             tools=tools,
             system_static=system_static,
             system_dynamic=system_dynamic,
-            context_manager=ContextManager(
-                definition.runtime.context, summary_fn=summary_fn
-            ),
+            context_manager=ContextManager(context_config, summary_fn=summary_fn),
             memory_items=memory_items,
             shared_context=shared_context,
+            llm_capability=llm_capability,
+            llm_metadata=llm_metadata,
+            llm_executor=llm_executor,
         )
     except Exception:
         await bridge.close()
@@ -493,6 +523,7 @@ async def emit_pause(
     tool_calls: list[dict[str, Any]],
     on_event: EventCallback | None,
     context_stats: dict[str, Any] | None = None,
+    extra_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     run.status = "waiting_approval"
     state: dict[str, Any] = {
@@ -504,6 +535,10 @@ async def emit_pause(
     }
     if context_stats is not None:
         state["context_stats"] = context_stats
+    if extra_state:
+        for key, value in extra_state.items():
+            if value is not None:
+                state[key] = value
     run.state = state
     run.updated_at = _utcnow()
     created: list[ToolApproval] = []

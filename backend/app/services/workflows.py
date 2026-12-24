@@ -20,7 +20,6 @@ import contextlib
 import contextvars
 import io
 import json
-import os
 import re
 import time
 import zipfile
@@ -500,34 +499,66 @@ def _eval_condition(cond: dict[str, Any], ctx: dict[str, Any]) -> bool:
 
 
 async def _llm_chat(params: dict[str, Any], ctx: dict[str, Any]) -> str:
+    from app.services.agent_runtime.llm import LLMCapabilityExecutor
+    from app.services.capability_secrets import is_service_identity
+    from app.services.router_key import personal_gateway_credentials
+
     s = get_settings()
-    if not (s.llm_base_url and s.llm_api_key and s.llm_model):
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY,
-            "LLM 节点未配置：请设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL",
-        )
+    runtime = ctx.get("__runtime") if isinstance(ctx.get("__runtime"), dict) else {}
+    db = runtime.get("db")
+    user = runtime.get("user")
     system = str(render_value(params.get("system") or "", ctx) or "")
     prompt = str(render_value(params.get("prompt") or params.get("text") or "", ctx) or "")
-    model = str(params.get("model") or s.llm_model)
     messages: list[dict[str, str]] = []
     if system:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
-    payload: dict[str, Any] = {"model": model, "messages": messages}
-    if isinstance(params.get("temperature"), (int, float)):
-        payload["temperature"] = params["temperature"]
-    if isinstance(params.get("max_tokens"), int):
-        payload["max_tokens"] = params["max_tokens"]
-    async with httpx.AsyncClient(timeout=300) as client:
-        resp = await client.post(
-            f"{s.llm_base_url.rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {s.llm_api_key}", "Content-Type": "application/json"},
-            json=payload,
+    temperature = params.get("temperature")
+    temperature = float(temperature) if isinstance(temperature, (int, float)) else None
+    if db is not None and user is not None:
+        if is_service_identity(user):
+            if not (s.llm_base_url and s.llm_api_key and s.llm_model):
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY,
+                    "LLM 节点未配置：请设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL",
+                )
+            credentials = (
+                s.llm_base_url,
+                s.llm_api_key,
+                str(params.get("model") or s.llm_model),
+            )
+        else:
+            personal = personal_gateway_credentials(user)
+            if not personal:
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "LLM 节点缺少个人 Gateway 密钥，请先完成企业登录或个人网关密钥配置",
+                )
+            credentials = (
+                personal[0],
+                personal[1],
+                str(params.get("model") or personal[2]),
+            )
+        executor = LLMCapabilityExecutor(
+            db, user, credentials=credentials, temperature=temperature
         )
-    if resp.status_code >= 400:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"LLM 调用失败 {resp.status_code}: {resp.text[:300]}")
-    data = resp.json()
-    return (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+    else:
+        if not (s.llm_base_url and s.llm_api_key and s.llm_model):
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                "LLM 节点未配置：请设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL",
+            )
+        executor = LLMCapabilityExecutor(
+            None,
+            None,
+            credentials=(
+                s.llm_base_url,
+                s.llm_api_key,
+                str(params.get("model") or s.llm_model),
+            ),
+            temperature=temperature,
+        )
+    return await executor.chat_text(messages)
 
 
 async def _http_request(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1478,6 +1509,7 @@ async def _execute_workflow_body(
         conversation.id if conversation is not None else "",
         execution_id=execution.id,
     )
+    ctx["__runtime"] = {"db": db, "user": user}
     workflow_obs.append_timeline(
         execution, {"type": "execution_start", "status": "running"}
     )
@@ -1622,6 +1654,7 @@ async def resume_workflow(
         execution.conversation_id or "",
         execution_id=execution.id,
     )
+    ctx["__runtime"] = {"db": db, "user": user}
     for nid, out in outputs.items():
         ctx[nid] = out
 

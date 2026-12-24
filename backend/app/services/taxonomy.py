@@ -12,7 +12,7 @@ SHELVES: dict[str, dict[str, Any]] = {
         "key": "brick",
         "label": "基础能力",
         "description": "技能 / 连接器 / 工具能力（rule/command/hook 保留能力、逛店默认不展示）。",
-        "kinds": ["skill", "mcp", "tool", "rule", "command", "hook"],
+        "kinds": ["skill", "mcp", "tool", "llm", "rule", "command", "hook"],
     },
     "recipe": {
         "key": "recipe",
@@ -58,6 +58,13 @@ KIND_META: dict[str, dict[str, str]] = {
         "what": "工具能力：平台云端沙箱函数，和 MCP 暴露的工具一样是可调用能力",
         "install": "无本地安装；仅 POST /api/runtime/tools/{name}/invoke",
         "runs_in": "runtime 沙箱 / MCP 客户端",
+        "local_install": "no",
+    },
+    "llm": {
+        "shelf": "brick",
+        "what": "LLM 能力：声明 Gateway 模型目录中的模型元数据，所有调用统一经 Gateway",
+        "install": "无本地安装；Agent 通过 runtime.model.capability 引用",
+        "runs_in": "Agent Runtime / LLMCapabilityExecutor / Gateway",
         "local_install": "no",
     },
     "rule": {

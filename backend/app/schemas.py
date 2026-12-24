@@ -33,6 +33,7 @@ CAPABILITY_TYPES = (
     "tool",
     "skill",
     "mcp",
+    "llm",
     "workflow",
     "plugin",
     "rule",
@@ -40,7 +41,7 @@ CAPABILITY_TYPES = (
     "hook",
 )
 CapabilityType = Literal[
-    "agent", "tool", "skill", "mcp", "workflow", "plugin", "rule", "command", "hook"
+    "agent", "tool", "skill", "mcp", "llm", "workflow", "plugin", "rule", "command", "hook"
 ]
 VISIBILITY_LEVELS = ("private", "team", "internal", "public")
 STATUS_LEVELS = ("draft", "reviewing", "published", "deprecated", "archived", "rejected", "returned")
@@ -720,6 +721,9 @@ class RuntimeTaskOut(BaseModel):
         default_factory=list,
         description="执行步骤轨迹（LLM/工具/技能/连接器调用）；仅 include_trace=true 时由接口回传",
     )
+    model_capability: str = ""
+    gateway_request_id: str = ""
+    gateway_usage: Any = None
 
 
 class AgentEditOut(BaseModel):
@@ -727,6 +731,7 @@ class AgentEditOut(BaseModel):
     prompt: str = ""
     dependencies: list[dict[str, str]] = Field(default_factory=list)
     base_version: str = ""
+    runtime: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentEditSave(BaseModel):
@@ -736,6 +741,7 @@ class AgentEditSave(BaseModel):
     tags: list[str] = Field(default_factory=list)
     new_version: str = Field(default="", max_length=50, description="留空则基于最新版本 patch+1")
     dependencies: list[AssembleDependency] = Field(default_factory=list)
+    runtime: dict[str, Any] | None = None
 
 
 class SkillEditOut(BaseModel):
@@ -1123,6 +1129,9 @@ class AgentChatOut(BaseModel):
     steps: list[dict[str, Any]] = Field(default_factory=list)
     approvals: list[ToolApprovalOut] = Field(default_factory=list)
     message_id: str = ""
+    model_capability: str = ""
+    gateway_request_id: str = ""
+    gateway_usage: Any = None
 
 
 class ToolApprovalDecisionRequest(BaseModel):

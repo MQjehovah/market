@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AgentConversation, AgentMessage, AgentRun, Capability, ToolApproval
 from app.services import agent_runner
+from app.services.agent_runtime.llm import LLMCapabilityExecutor
 from app.services.agent_runtime.tools import (
     PreparedRuntime,
     emit_pause,
@@ -31,6 +32,50 @@ def _utcnow():
     return utcnow()
 
 
+def _merge_gateway_meta(aggregate: dict[str, Any], meta: dict[str, Any]) -> None:
+    if not isinstance(meta, dict) or not meta:
+        return
+    if meta.get("model_capability"):
+        aggregate["model_capability"] = meta["model_capability"]
+    if meta.get("request_id"):
+        aggregate["gateway_request_id"] = meta["request_id"]
+    usage = meta.get("usage")
+    if isinstance(usage, dict):
+        current = aggregate.get("gateway_usage")
+        if not isinstance(current, dict):
+            current = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            try:
+                value = int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            current[key] = int(current.get(key) or 0) + value
+        aggregate["gateway_usage"] = current
+    else:
+        aggregate.setdefault("gateway_usage", "not_provided")
+    requests = aggregate.setdefault("gateway_requests", [])
+    requests.append(
+        {
+            "request_id": str(meta.get("request_id") or ""),
+            "model": str(meta.get("exit_model") or ""),
+            "usage": usage if isinstance(usage, dict) else "not_provided",
+        }
+    )
+    aggregate["gateway_requests"] = requests[-20:]
+
+
+def _gateway_result_fields(gateway_meta: dict[str, Any] | None) -> dict[str, Any]:
+    meta = gateway_meta or {}
+    if not meta:
+        return {}
+    fields = {
+        "model_capability": str(meta.get("model_capability") or ""),
+        "gateway_request_id": str(meta.get("gateway_request_id") or ""),
+        "gateway_usage": meta.get("gateway_usage", "not_provided"),
+    }
+    return fields
+
+
 async def _finish_with_output(
     db: AsyncSession,
     user: Any,
@@ -47,6 +92,7 @@ async def _finish_with_output(
     context_stats: dict[str, Any] | None = None,
     usage_action: str = "agent_chat",
     usage_payload: dict[str, Any] | None = None,
+    gateway_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     duration_ms = int((time.monotonic() - started_mono) * 1000)
     if conversation is not None and run is not None:
@@ -64,6 +110,9 @@ async def _finish_with_output(
         state: dict[str, Any] = {"steps": steps[-100:]}
         if context_stats is not None:
             state["context_stats"] = context_stats
+        if gateway_meta:
+            state.update(_gateway_result_fields(gateway_meta))
+            state["gateway_requests"] = list(gateway_meta.get("gateway_requests") or [])
         run.state = state
         run.finished_at = _utcnow()
         run.updated_at = _utcnow()
@@ -86,7 +135,7 @@ async def _finish_with_output(
             conversation_id=conversation.id,
         )
         await db.commit()
-        return {
+        result = {
             "status": "completed",
             "run_id": run.id,
             "conversation_id": conversation.id,
@@ -95,6 +144,8 @@ async def _finish_with_output(
             "steps": steps,
             "message_id": assistant.id,
         }
+        result.update(_gateway_result_fields(gateway_meta))
+        return result
 
     payload = dict(usage_payload or {})
     payload["tool_calls"] = tool_calls_count
@@ -108,7 +159,7 @@ async def _finish_with_output(
         conversation_id=conversation_id,
     )
     await db.commit()
-    return {
+    result = {
         "status": "completed",
         "run_id": run_id,
         "conversation_id": conversation_id,
@@ -116,6 +167,8 @@ async def _finish_with_output(
         "tool_calls": tool_calls_count,
         "steps": steps,
     }
+    result.update(_gateway_result_fields(gateway_meta))
+    return result
 
 
 async def run_react_loop(
@@ -141,12 +194,23 @@ async def run_react_loop(
     count_all_tool_calls: bool = False,
     usage_action: str = "agent_chat",
     usage_payload: dict[str, Any] | None = None,
+    gateway_meta: dict[str, Any] | None = None,
+    loop_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     started = started_mono if started_mono is not None else time.monotonic()
     llm_client = httpx.AsyncClient(timeout=300)
     stream_mode = on_event is not None
     last_context_stats: dict[str, Any] | None = None
     context_manager = prepared.context_manager
+    gateway_meta = dict(gateway_meta or {})
+    executor = getattr(prepared, "llm_executor", None)
+    if executor is None:
+        executor = LLMCapabilityExecutor(
+            db,
+            user,
+            capability=getattr(prepared, "llm_capability", None),
+            temperature=getattr(prepared.definition.runtime.model, "temperature", None),
+        )
     try:
         if pending_tool_calls:
             contents, executed = await process_tool_batch(
@@ -195,19 +259,23 @@ async def run_react_loop(
                     on_event, {"type": "context_stats", "stats": last_context_stats}
                 )
             if stream_mode:
-                message = await agent_runner._chat_completion_stream(
+                message = await executor.chat(
                     messages,
                     prepared.tools,
+                    stream=True,
                     on_event=on_event,
                     emit_tokens=True,
                     client=llm_client,
                 )
             else:
-                data = await agent_runner._chat_completion(
-                    messages, prepared.tools, client=llm_client
+                message = await executor.chat(
+                    messages,
+                    prepared.tools,
+                    stream=False,
+                    client=llm_client,
                 )
-                choice = (data.get("choices") or [{}])[0]
-                message = choice.get("message") or {}
+            if hasattr(executor, "consume_meta"):
+                _merge_gateway_meta(gateway_meta, executor.consume_meta())
             tool_calls_msg = message.get("tool_calls")
             if tool_calls_msg:
                 for tc in tool_calls_msg:
@@ -248,6 +316,7 @@ async def run_react_loop(
                         tool_calls=tool_calls_msg,
                         on_event=on_event,
                         context_stats=last_context_stats,
+                        extra_state={"gateway_meta": gateway_meta},
                     )
                 contents, executed = await process_tool_batch(
                     db,
@@ -293,6 +362,7 @@ async def run_react_loop(
                 context_stats=last_context_stats,
                 usage_action=usage_action,
                 usage_payload=usage_payload,
+                gateway_meta=gateway_meta,
             )
 
         if conversation is not None:
@@ -314,6 +384,7 @@ async def run_react_loop(
             context_stats=last_context_stats,
             usage_action=usage_action,
             usage_payload=usage_payload,
+            gateway_meta=gateway_meta,
         )
     finally:
         await llm_client.aclose()

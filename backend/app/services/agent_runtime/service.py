@@ -108,6 +108,8 @@ async def _enqueue_post_run_jobs(
         (conversation.id if conversation is not None else result.get("conversation_id")) or ""
     )
     service_identity = is_service_identity(user)
+    model_capability = getattr(prepared.llm_capability, "name", "") or ""
+    model_version = getattr(prepared.llm_capability, "version", "") or ""
     queued = False
     if conversation is not None and run is not None:
         non_system = [m for m in messages if m.get("role") != "system"]
@@ -122,6 +124,8 @@ async def _enqueue_post_run_jobs(
                     "agent_name": cap.name,
                     "user_id": getattr(user, "id", ""),
                     "service_identity": service_identity,
+                    "model_capability": model_capability,
+                    "model_version": model_version,
                 },
                 idempotency_key=f"summary:{conversation.id}:{run.id}",
             )
@@ -151,6 +155,8 @@ async def _enqueue_post_run_jobs(
                 "messages": snapshot,
                 "save_to_memory": bool(runtime.reflection.save_to_memory),
                 "service_identity": service_identity,
+                "model_capability": model_capability,
+                "model_version": model_version,
             },
             idempotency_key=f"reflection:{run_id}" if run_id else None,
         )
@@ -344,13 +350,17 @@ async def run_stateless_agent(
             task_text=task_text,
             messages=messages,
         )
-        return {
+        payload = {
             "mode": "llm",
             "output": result.get("output") or "",
             "runtime": prepared.runtime,
             "tool_calls": result.get("tool_calls", 0),
             "steps": result.get("steps") or [],
         }
+        for key in ("model_capability", "gateway_request_id", "gateway_usage"):
+            if key in result:
+                payload[key] = result[key]
+        return payload
     finally:
         if prepared is not None:
             await prepared.bridge.close()
@@ -439,6 +449,8 @@ async def resume_run(
             decisions=decisions,
             approval_mode="pause",
             started_mono=time.monotonic(),
+            gateway_meta=dict(state.get("gateway_meta") or {}),
+            loop_state=state,
         )
         await _enqueue_post_run_jobs(
             db,

@@ -61,6 +61,7 @@ def build_plugin_json(
     assembled: bool = False,
     editable: bool = False,
     base_persona: dict[str, str] | None = None,
+    runtime: dict[str, Any] | None = None,
 ) -> bytes:
     data: dict[str, Any] = {"name": name, "description": description or "", "version": version}
     if role:
@@ -72,6 +73,8 @@ def build_plugin_json(
     if base_persona:
         data["base_persona"] = base_persona
     data["dependencies"] = list(dependencies or [])
+    if isinstance(runtime, dict) and runtime:
+        data["runtime"] = runtime
     return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
 
 
@@ -179,7 +182,12 @@ def legacy_agent_to_new(
         out[path] = data
 
     out[PLUGIN_JSON] = build_plugin_json(
-        name=name, description=description, version=version, role=role, dependencies=deps
+        name=name,
+        description=description,
+        version=version,
+        role=role,
+        dependencies=deps,
+        runtime=meta.get("runtime") if isinstance(meta.get("runtime"), dict) else None,
     )
     out[agent_md_path(name)] = build_agent_md(name, description, prompt)
     for s in servers:
